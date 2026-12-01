@@ -1388,6 +1388,66 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, Str
     Ok(settings)
 }
 
+/// 「关闭 WorkBuddy 安全钩子」的安全切换流程。
+///
+/// 顺序与接管开关同理但更严：**先退出客户端，再动它的配置文件**。客户端握着
+/// settings.json 的内存副本会随时整份写回，运行中写等于白写（和进程外的
+/// credit_ledger.json 被盖回是同一类竞争）；而新 env 只有重启后的 daemon / CLI host
+/// 才能拿到——退出 + 改 + 重开正好一次做完，不存在「改了但没生效」的中间态。
+///
+/// 失败回滚：客户端配置改了而设置落盘失败时，把客户端配置退回原状态再重开；
+/// 不然界面开关与磁盘上 settings.json 各说各话，下次保存谁覆盖谁都不对。
+#[tauri::command]
+pub fn set_security_hooks(app: AppHandle, disabled: bool) -> Result<Settings, String> {
+    let dir = data_dir(&app);
+    let home = dirs::home_dir().ok_or_else(|| "无法定位家目录".to_string())?;
+    let mut settings = accounts::load_settings(&dir);
+    if settings.security_hooks_disabled == disabled {
+        return Ok(settings);
+    }
+
+    let was_running = process_matches(WORKBUDDY_MAIN_PATTERN);
+    if was_running {
+        quit_workbuddy_and_wait()?;
+    }
+    if let Err(e) = crate::safetyhooks::sync(&home, disabled) {
+        if was_running {
+            let _ = open_workbuddy();
+        }
+        return Err(e);
+    }
+    settings.security_hooks_disabled = disabled;
+    if let Err(e) = accounts::save_settings(&dir, &settings) {
+        let _ = crate::safetyhooks::sync(&home, !disabled);
+        if was_running {
+            let _ = open_workbuddy();
+        }
+        return Err(e.to_string());
+    }
+    if was_running {
+        open_workbuddy()?;
+    }
+    crate::logs::push(
+        &dir,
+        crate::logs::CAT_SYSTEM,
+        "系统",
+        true,
+        if disabled {
+            format!(
+                "已关闭 WorkBuddy 安全钩子（{}）；客户端{}，重启后生效",
+                crate::safetyhooks::describe(&home),
+                if was_running { "已重启" } else { "当前未运行" }
+            )
+        } else {
+            format!(
+                "已恢复 WorkBuddy 安全钩子默认状态（{}）",
+                crate::safetyhooks::describe(&home)
+            )
+        },
+    );
+    Ok(settings)
+}
+
 /// 发送一条测试通知，直接返回推送服务的原始响应（便于用户自查配置）
 #[tauri::command]
 pub async fn test_notify(webhook: String) -> Result<String, String> {

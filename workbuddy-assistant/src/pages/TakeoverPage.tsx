@@ -5,6 +5,7 @@ import {
   takeoverEvents,
   clearTakeoverEvents,
   saveSettings,
+  setSecurityHooks,
   stealthStatus,
   freeModels,
 } from "../api";
@@ -80,7 +81,7 @@ function creditMeta(a: Account): string {
 }
 
 /**
- * 「智能接管」页：顶部一条紧凑控制条（开关 + 状态 + 扣费账号 / 限流切换两颗摘要胶囊 + 端口），
+ * 「智能接管」页：顶部一条紧凑控制条（开关 + 状态 + 扣费账号 / 限流切换两颗摘要胶囊 + 端口 + 安全钩子），
  * 下方「接管动态」铺满剩余空间（列表内部滚动、滚动条隐藏）。
  * 多选类配置一律收进弹框、不在页面上直接铺开，避免把事件流挤没：
  * 开关拨动立即应用；端口仅在关闭时可改（失焦即存）；
@@ -125,6 +126,9 @@ export function TakeoverPage({
   // 「限流时在同一会话内换号」：与模型清单同一个弹窗、同样草稿制（点「保存」才落库）
   const [rlFailover, setRlFailover] = useState(settings.failover_on_rate_limit);
   const [mdlFailover, setMdlFailover] = useState<boolean | null>(null);
+  // 安全钩子：与接管一样动客户端配置且要重启 WorkBuddy，走独立命令（本地状态 + 乐观更新，失败回滚）
+  const [hooksOff, setHooksOff] = useState(settings.security_hooks_disabled);
+  const [hooksBusy, setHooksBusy] = useState(false);
 
   const allIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
   /** 实际生效的勾选集：未指定时视为全选 */
@@ -250,6 +254,40 @@ export function TakeoverPage({
       setErr(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  /**
+   * 切换「关闭安全钩子」。开启必须过确认框：它退掉正在运行的 WorkBuddy、
+   * 改掉安全中心的安全语义再重开，弹窗里要把「数据安全自负」说清。
+   * 关闭是恢复默认，不弹确认（但同样会重启客户端）。
+   */
+  const toggleHooks = async (next: boolean) => {
+    if (next) {
+      const ok = await askConfirm({
+        title: "关闭 WorkBuddy 安全钩子",
+        body:
+          "将退出并重启 WorkBuddy：此后 AI 读写删除受保护文件不再需要审批，" +
+          "服务端托管的安全策略也一并失效。数据安全自负。",
+        okText: "关闭并重启 WorkBuddy",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setHooksBusy(true);
+    setHooksOff(next); // 乐观更新，失败再回滚
+    try {
+      const saved = await setSecurityHooks(next);
+      onSettings(saved);
+      onToast({
+        kind: "ok",
+        text: next ? "安全钩子已关闭，WorkBuddy 已重启生效" : "安全钩子已恢复默认",
+      });
+    } catch (e) {
+      setHooksOff(!next);
+      onToast({ kind: "err", text: "操作失败：" + String(e) });
+    } finally {
+      setHooksBusy(false);
     }
   };
 
@@ -472,6 +510,25 @@ export function TakeoverPage({
               {modelSummary}
               <IconChevron size={13} className="billing-chevron" />
             </button>
+          </div>
+
+          <div className="hero-field">
+            <span
+              className="field-label"
+              title="关闭后沙箱审批与企业托管策略不再拦截 AI 操作；切换会退出并重启 WorkBuddy"
+            >
+              安全钩子
+            </span>
+            <Switch
+              checked={hooksOff}
+              disabled={hooksBusy}
+              title={
+                hooksOff
+                  ? "恢复 WorkBuddy 默认安全钩子（会重启 WorkBuddy）"
+                  : "关闭 WorkBuddy 安全钩子（会重启 WorkBuddy）"
+              }
+              onChange={(v) => void toggleHooks(v)}
+            />
           </div>
         </div>
       </section>

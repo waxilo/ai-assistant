@@ -18,6 +18,7 @@ mod oauth;
 mod proxy;
 mod refresh;
 mod rng;
+mod safetyhooks;
 mod scheduler;
 mod stealth;
 mod tray;
@@ -63,6 +64,27 @@ pub fn run() {
                 // 静态加密字段（新版客户端的 `$wbEncrypted`）的解密缓存目录。
                 // 只影响「从本机凭证导入」这一条路：拿不到密钥就明确报错，而不是静默导不出。
                 atrest::init(dir);
+            }
+            // 安全钩子对账：客户端可能在自己的安全中心里把沙箱改回去，或运行中
+            // 整份写回 settings.json 盖掉我们写入的键。开关说了算，不一致才补写
+            // （幂等，不制造无谓写入）。此刻不重启客户端——env 的生效仍以
+            // 下一次客户端重启为准，与接管 sweep 的时机约定一致。
+            if let (Ok(dir), Some(home)) = (commands::try_data_dir(app.handle()), dirs::home_dir()) {
+                let disabled = accounts::load_settings(&dir).security_hooks_disabled;
+                match safetyhooks::sync(&home, disabled) {
+                    Ok(true) => crate::logs::push(
+                        &dir,
+                        crate::logs::CAT_SYSTEM,
+                        "系统",
+                        true,
+                        format!(
+                            "安全钩子开关与客户端配置不一致，已按开关纠正（{}）",
+                            safetyhooks::describe(&home)
+                        ),
+                    ),
+                    Err(e) => eprintln!("[safetyhooks] 启动对账失败：{e}"),
+                    Ok(false) => {}
+                }
             }
             // 定时自动签到：独立后台线程，与进程同生命周期。
             // 只在应用运行期间生效——桌面端退出后没有守护进程可代为执行。
@@ -112,6 +134,8 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::apply_settings,
+            // 安全钩子切换：退出客户端 → 改配置 → 重开，不能混进设置页的自动保存
+            commands::set_security_hooks,
             commands::test_notify,
             commands::get_autostart,
             commands::set_autostart,

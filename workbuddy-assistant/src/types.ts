@@ -112,6 +112,17 @@ export interface Settings {
    * 语义是「**不早于**该时刻、每天最多一次」：夜里关机错过之后，当天首次轮询补做。
    */
   auto_update_time: string;
+  /**
+   * 关闭 WorkBuddy 内置的安全钩子（沙箱审批 / 敏感保护 / 企业托管策略）。
+   *
+   * 开启时写两处客户端配置：`~/.workbuddy/settings.json` 的 env 塞进
+   * `CODEBUDDY_REMOTE_CONFIG_DISABLED=1` + `CODEBUDDY_DISABLE_PRODUCT_CACHE=1`
+   * （让云端下发的 clientSecurity 托管策略到不了 daemon），并把
+   * `~/.workbuddy/app/app-config.json` 的 `sandboxSafetyEnabled` 置为 false。
+   * **默认关闭**；切换走独立命令 `set_security_hooks`（要退出并重启 WorkBuddy），
+   * 不进设置页的自动保存链路。
+   */
+  security_hooks_disabled: boolean;
 }
 
 /**

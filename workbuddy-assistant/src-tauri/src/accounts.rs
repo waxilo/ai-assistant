@@ -253,6 +253,17 @@ pub struct Settings {
     /// 当天首次轮询就补做（否则「默认凌晨 5 点」对从不留夜机的用户等于永不生效）。
     #[serde(default = "default_auto_update_time")]
     pub auto_update_time: String,
+    /// 关闭 WorkBuddy 内置的安全钩子（沙箱审批 / 敏感保护 / 企业托管策略）。
+    ///
+    /// 开启时写两处客户端配置：`~/.workbuddy/settings.json` 的 `env` 塞进
+    /// `CODEBUDDY_REMOTE_CONFIG_DISABLED=1` 与 `CODEBUDDY_DISABLE_PRODUCT_CACHE=1`
+    /// （让云端下发的 clientSecurity 托管策略到不了 daemon——被托管时客户端 UI 里
+    /// 的安全开关是灰的、沙箱强制开启）；再把 `~/.workbuddy/app/app-config.json` 的
+    /// `sandboxSafetyEnabled` 置为 false（本地沙箱安全的开关，默认 true）。
+    /// 落点与对账见 [`crate::safetyhooks`]。**默认关闭**：动的是客户端的安全语义，
+    /// 不该不经确认就替用户松绑，所以用裸 `serde(default)` 而不是 `default_true`。
+    #[serde(default)]
+    pub security_hooks_disabled: bool,
 }
 
 impl Default for Settings {
@@ -283,6 +294,8 @@ impl Default for Settings {
             // 静默更新默认开：常驻工具的更新不该等人想起来点按钮
             auto_update_enabled: true,
             auto_update_time: default_auto_update_time(),
+            // 安全钩子默认不动：给 AI 松绑是用户显式选择的结果
+            security_hooks_disabled: false,
         }
     }
 }
