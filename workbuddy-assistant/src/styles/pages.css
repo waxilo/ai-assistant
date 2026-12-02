@@ -635,6 +635,28 @@ input.port-input:disabled {
   color: var(--primary);
 }
 
+/* 安全钩子作用域徽标：这句必须「看着像状态、不像按钮」——
+   它只陈述「企业终端钩子还在拦」，点了也没有任何动作（hover 只出提示）。 */
+.hook-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft-2);
+  color: var(--warn-d);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: help;
+  user-select: none;
+}
+.hook-chip svg {
+  flex: 0 0 auto;
+}
+
 /* ── 参与扣费弹窗：账号行 + 积分摘要 ─────────────────────── */
 .billing-list {
   max-height: 320px;

@@ -33,6 +33,17 @@
 //! 必须在客户端退出之后进行（[`crate::commands::set_security_hooks`] 的顺序）；
 //! [`sync`] 是启动时的幂等对账，只在检测到不一致时才补写。
 //!
+//! # 第三层：企业终端钩子（本开关**关不掉**，也不该关）
+//!
+//! 上面两层都在 WorkBuddy 自己的语义里。真正会在公司机器上拦人的往往是第三层：
+//! 终端管控（如云枢 DLP）把自己的可执行文件注册进 `settings.json` 的
+//! `hooks.PreToolUse`，客户端每次工具调用前拉起它判定，`exit=2` 即拦
+//! （日志原样：`action=block policy_id="policy_…" matched_rules=[admin_command_rules]`）。
+//! 它读的不是 `env`，也不是 `sandboxSafetyEnabled`，所以本开关对它一无所知——
+//! 于是 [`external_hooks`] 只做**只读探测**，[`describe`] 把「这些不归本开关管」
+//! 写进现场交代，界面据此提示。**任何情况下都不删、不改别人的钩子**：那是公司
+//! 统一下发的安全管控，删了会留痕（审计照样 publish 到服务端）且随时被重新下发。
+//!
 //! # app-config 的单向性
 //!
 //! `sandboxSafetyEnabled` 只在「关闭钩子」时写 false；恢复时不删别人文件里的值
@@ -50,6 +61,24 @@ pub const HOOK_OFF_ENV_KEYS: &[(&str, &str)] = &[
 
 /// 本地沙箱安全的配置键（`~/.workbuddy/app/app-config.json`；缺省 = true = 开）
 const SANDBOX_SAFETY_KEY: &str = "sandboxSafetyEnabled";
+
+/// 第三方（企业终端管控）注入的工具钩子：**只读探测**，本模块既不删也不改。
+///
+/// 这一层与上面两层是分开的：它写在 `settings.json` 的 `hooks` 里，由客户端在每次
+/// 工具调用前后拉起子进程判定（企业 DLP 的 `PreToolUse` 拒绝会真的拦住命令）。
+/// 本开关写的 `env` 与 `app-config` 都到不了这里，所以界面上必须如实标注——
+/// 否则用户会把 DLP 的拦截当成「开关失效」来报障（2026-12-02 实测踩到）。
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ExternalHook {
+    /// 事件名（`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`）
+    pub event: String,
+    /// 归一后的来源标签（认识的叫名字，不认识的取可执行文件名）
+    pub vendor: String,
+    /// 原始命令行（界面 tooltip 里给人看）
+    pub command: String,
+    /// 是否挂在能阻断工具调用的位置：只有 `PreToolUse` 的拒绝会真的拦住命令
+    pub blocking: bool,
+}
 
 fn wb_settings_path(home: &Path) -> PathBuf {
     home.join(".workbuddy").join("settings.json")
@@ -185,7 +214,106 @@ pub fn describe(home: &Path) -> String {
             _ => "缺省(开)".to_string(),
         })
         .unwrap_or_else(|| "缺省(开)".to_string());
-    format!("env[{keys}] sandboxSafetyEnabled={sandbox}")
+    let base = format!("env[{keys}] sandboxSafetyEnabled={sandbox}");
+
+    // 现场必须交代第三层：不写清「这些不归本开关管」，拦截会被误判成开关失效
+    let ext = external_hooks(home);
+    if ext.is_empty() {
+        return base;
+    }
+    let names = ext
+        .iter()
+        .map(|h| format!("{}@{}", h.vendor, h.event))
+        .collect::<Vec<_>>()
+        .join("、");
+    let blocking = ext.iter().filter(|h| h.blocking).count();
+    let scope = if blocking > 0 {
+        format!(
+            "其中 {blocking} 个挂在 PreToolUse、会拦截工具调用；本开关只覆盖上面两层，关不掉它们"
+        )
+    } else {
+        "均不在 PreToolUse，只做审计".to_string()
+    };
+    format!("{base}；另有企业终端钩子 {} 个（{names}），{scope}", ext.len())
+}
+
+/// 探测 `settings.json` 的 `hooks` 里由第三方（企业终端管控）注入的钩子。
+///
+/// **只读**：读不到 / 结构不认识一律返回空——探测只用于「告诉用户真相」，
+/// 不该因为别人改了自己的配置结构就把界面搞崩。
+pub fn external_hooks(home: &Path) -> Vec<ExternalHook> {
+    match read_json(&wb_settings_path(home)) {
+        Ok(v) => collect_external_hooks(&v),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 从整份配置里抽钩子。形状是
+/// `hooks[event] = [{ matcher?, hooks: [{ type, command }] }]`，
+/// 另兼容**简写** `{ command }`（直接挂命令、不套一层 `hooks`）。
+fn collect_external_hooks(v: &Value) -> Vec<ExternalHook> {
+    let Some(map) = v.get("hooks").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ExternalHook> = Vec::new();
+    for (event, entries) in map {
+        let Some(list) = entries.as_array() else { continue };
+        for entry in list {
+            let commands: Vec<&str> = match entry.get("hooks").and_then(Value::as_array) {
+                Some(inner) => inner
+                    .iter()
+                    .filter_map(|h| h.get("command").and_then(Value::as_str))
+                    .collect(),
+                None => entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect(),
+            };
+            for command in commands {
+                let hook = ExternalHook {
+                    event: event.clone(),
+                    vendor: vendor_of(command),
+                    command: command.to_string(),
+                    blocking: event == "PreToolUse",
+                };
+                // 同一份配置里同一条命令可能被挂多次，界面上一份就够
+                if !out.contains(&hook) {
+                    out.push(hook);
+                }
+            }
+        }
+    }
+    // 稳定顺序：先事件名再命令，同一份配置每次读出来的列表完全一致
+    out.sort_by(|a, b| {
+        (a.event.as_str(), a.command.as_str()).cmp(&(b.event.as_str(), b.command.as_str()))
+    });
+    out
+}
+
+/// 命令 → 来源标签。认识的给名字，不认识的就给可执行文件名（而不是整条命令：
+/// tooltip 里已经有两百字，标签只需要让人一眼认出「这是谁装的」）。
+fn vendor_of(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("aidr-hook-engine") || lower.contains("yunshu") {
+        return "云枢 DLP".into();
+    }
+    if lower.contains("kuafu") {
+        return "微步 Kuafu".into();
+    }
+    exe_basename(command).unwrap_or_else(|| command.to_string())
+}
+
+/// 取命令里第一个 token 的文件名；带空格的路径可能被引号包住，先按引号切。
+fn exe_basename(command: &str) -> Option<String> {
+    let c = command.trim();
+    let path = match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => c.split_whitespace().next().unwrap_or(c),
+    };
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -276,5 +404,110 @@ mod tests {
         assert!(sync(&home, true).is_err());
         // 报错路径不该把文件改坏
         assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), "not json {");
+    }
+
+    // ── 第三层：企业终端钩子只读探测 ──────────────────────────────
+
+    /// 取自真机配置原文（云枢 DLP + 微步 Kuafu），两种引号都覆盖
+    const REAL_HOOKS: &str = r#"{
+      "env": {"CODEBUDDY_BASE_URL": "http://127.0.0.1:8787"},
+      "hooks": {
+        "PostToolUse": [
+          {"hooks": [{"command": "\"C:/Program Files (x86)/Threatbook/Agent/Kuafu.exe\" buddy_posttooluse", "type": "command"}]},
+          {"hooks": [{"command": "C:/Users/sloan.wang/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PostToolUse", "type": "command"}], "matcher": ".*"}
+        ],
+        "PreToolUse": [
+          {"hooks": [{"command": "C:/Users/sloan.wang/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PreToolUse", "type": "command"}], "matcher": ".*"}
+        ]
+      }
+    }"#;
+
+    #[test]
+    fn external_hooks_reports_third_party_and_marks_blocking() {
+        let home = temp_home("ext");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+
+        let hooks = external_hooks(&home);
+        assert_eq!(hooks.len(), 3, "三条命令都要被认出来：{hooks:?}");
+
+        let pre: Vec<_> = hooks.iter().filter(|h| h.event == "PreToolUse").collect();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0].vendor, "云枢 DLP");
+        assert!(pre[0].blocking, "PreToolUse 的拒绝会真的拦住命令");
+
+        // 带空格路径的那条也要认成 Kuafu（引号不能被当成命令分隔）
+        let kuafu = hooks.iter().find(|h| h.vendor == "微步 Kuafu").unwrap();
+        assert_eq!(kuafu.event, "PostToolUse");
+        assert!(!kuafu.blocking, "审计类事件不算拦截");
+
+        // 稳定顺序：同一份配置读两次完全一致
+        assert_eq!(hooks, external_hooks(&home));
+    }
+
+    #[test]
+    fn external_hooks_tolerates_missing_and_malformed() {
+        let home = temp_home("ext-bad");
+        for bad in [
+            r#"{"env":{}}"#,
+            r#"{"hooks": 3}"#,
+            r#"{"hooks": {"PreToolUse": "nope"}}"#,
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command"}]}, "x", 7]}}"#,
+        ] {
+            fs::write(wb_settings_path(&home), bad).unwrap();
+            assert!(
+                external_hooks(&home).is_empty(),
+                "结构不认识就当没有，不能 panic：{bad}"
+            );
+        }
+        // 配置文件本身坏掉也只是「探测不到」，不影响开关本身
+        fs::write(wb_settings_path(&home), "not json {").unwrap();
+        assert!(external_hooks(&home).is_empty());
+    }
+
+    #[test]
+    fn external_hooks_accepts_short_form_and_dedups() {
+        let home = temp_home("ext-short");
+        let same = "C:/tools/my-hook.exe run";
+        fs::write(
+            wb_settings_path(&home),
+            format!(r#"{{"hooks":{{"PreToolUse":[{{"command":"{same}"}},{{"command":"{same}"}}]}}}}"#),
+        )
+        .unwrap();
+        let hooks = external_hooks(&home);
+        assert_eq!(hooks.len(), 1, "简写形状要认，重复条目只留一份：{hooks:?}");
+        assert_eq!(hooks[0].vendor, "my-hook.exe", "不认识的给可执行文件名");
+        assert!(hooks[0].blocking);
+    }
+
+    #[test]
+    fn describe_names_external_hooks_and_our_scope() {
+        let home = temp_home("ext-describe");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        let text = describe(&home);
+        assert!(text.contains("云枢 DLP"), "{text}");
+        assert!(text.contains("微步 Kuafu"), "{text}");
+        assert!(text.contains("本开关"), "现场交代必须点明边界：{text}");
+        assert!(text.contains("PreToolUse"), "{text}");
+    }
+
+    #[test]
+    fn sync_never_touches_external_hooks() {
+        let home = temp_home("ext-keep");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+
+        // 开：别人的 hooks 一字不动，我们只加 env
+        assert!(sync(&home, true).unwrap());
+        let on: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        assert_eq!(on["hooks"], serde_json::from_str::<Value>(REAL_HOOKS).unwrap()["hooks"]);
+        assert_eq!(on["env"]["CODEBUDDY_REMOTE_CONFIG_DISABLED"], "1");
+
+        // 关：同样不动（只回收我们自己的键；接管的端点键必须留着）
+        assert!(sync(&home, false).unwrap());
+        let off: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        assert_eq!(off["hooks"], on["hooks"]);
+        assert_eq!(off["env"]["CODEBUDDY_BASE_URL"], "http://127.0.0.1:8787");
+        assert!(off["env"].get("CODEBUDDY_REMOTE_CONFIG_DISABLED").is_none());
     }
 }

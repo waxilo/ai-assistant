@@ -18,6 +18,7 @@ import type {
   StealthStatus,
   JournalEvent,
   FreeModelsReport,
+  ExternalHook,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -139,6 +140,14 @@ export const applySettings = (settings: Settings) =>
  */
 export const setSecurityHooks = (disabled: boolean) =>
   invoke<Settings>("set_security_hooks", { disabled });
+
+/**
+ * 只读探测客户端配置里第三方（企业终端管控）注入的工具钩子。
+ *
+ * 用于在「安全钩子」开关旁标注边界：`hooks.PreToolUse` 的拒绝来自公司 DLP，
+ * 与开关写的 `env` 无关，本开关关不掉。**只读**——不会删改任何钩子条目。
+ */
+export const externalHooks = () => invoke<ExternalHook[]>("external_hooks");
 
 /** 发一条测试通知，返回推送服务的原始响应 */
 export const testNotify = (webhook: string) =>

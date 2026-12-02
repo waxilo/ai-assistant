@@ -126,6 +126,25 @@ export interface Settings {
 }
 
 /**
+ * 客户端配置里由第三方（企业终端管控）注入的工具钩子。
+ *
+ * **只读探测结果**：本应用的「安全钩子」开关只写 `settings.json` 的 `env` 与
+ * `app-config.json` 的 `sandboxSafetyEnabled`，碰不到这些条目（那是公司统一下发的
+ * 安全管控，删了会留痕且随时被重新下发）。所以界面只如实标注「这些不归本开关管」，
+ * 避免把 DLP 的拦截当成开关失效。
+ */
+export interface ExternalHook {
+  /** 事件名：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` */
+  event: string;
+  /** 来源标签（如「云枢 DLP」「微步 Kuafu」） */
+  vendor: string;
+  /** 原始命令行 */
+  command: string;
+  /** 是否挂在 `PreToolUse` —— 只有这一层的拒绝会真的拦住工具调用 */
+  blocking: boolean;
+}
+
+/**
  * 直接读本机 WorkBuddy 登录文件（auth/*.info）得到的账号。
  * 一次就能拿到 token + 昵称 + 手机号，是首选通道。
  */

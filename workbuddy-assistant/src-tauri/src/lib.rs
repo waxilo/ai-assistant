@@ -136,6 +136,8 @@ pub fn run() {
             commands::apply_settings,
             // 安全钩子切换：退出客户端 → 改配置 → 重开，不能混进设置页的自动保存
             commands::set_security_hooks,
+            // 只读探测企业终端注入的 hooks：给开关标注「这些不归本开关管」
+            commands::external_hooks,
             commands::test_notify,
             commands::get_autostart,
             commands::set_autostart,

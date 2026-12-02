@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { Account, FreeModelsReport, JournalEvent, Settings, StealthStatus } from "../types";
+import type {
+  Account,
+  ExternalHook,
+  FreeModelsReport,
+  JournalEvent,
+  Settings,
+  StealthStatus,
+} from "../types";
 import {
   applySettings,
   takeoverEvents,
   clearTakeoverEvents,
   saveSettings,
   setSecurityHooks,
+  externalHooks,
   stealthStatus,
   freeModels,
 } from "../api";
@@ -129,10 +137,31 @@ export function TakeoverPage({
   // 安全钩子：与接管一样动客户端配置且要重启 WorkBuddy，走独立命令（本地状态 + 乐观更新，失败回滚）
   const [hooksOff, setHooksOff] = useState(settings.security_hooks_disabled);
   const [hooksBusy, setHooksBusy] = useState(false);
+  // 企业终端钩子（公司 DLP 等）：本开关关不掉，只读探测后在界面上把边界说清
+  const [extHooks, setExtHooks] = useState<ExternalHook[]>([]);
 
   const allIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
   /** 实际生效的勾选集：未指定时视为全选 */
   const effective = billing.length === 0 ? allIds : billing;
+
+  /** 只读探测企业终端钩子；失败就当没有——探测不该把页面打断 */
+  const loadExternalHooks = useCallback(async () => {
+    try {
+      setExtHooks(await externalHooks());
+    } catch {
+      setExtHooks([]);
+    }
+  }, []);
+
+  /** 真的会拦住工具调用的那些（只有 PreToolUse 的拒绝会生效） */
+  const extBlocking = useMemo(() => extHooks.filter((h) => h.blocking), [extHooks]);
+  /** 徽标 tooltip：把「谁装的、挂在哪个事件」摊开，别只甩一个数字 */
+  const extTip = useMemo(
+    () =>
+      "公司终端管控注入的工具钩子，本开关不覆盖（只能由 IT 放行）：\n" +
+      extHooks.map((h) => `${h.event} · ${h.vendor}`).join("\n"),
+    [extHooks]
+  );
 
   /** 刷新接管状态与事件流（15 秒自动轮询） */
   const refreshStealth = useCallback(async () => {
@@ -157,6 +186,11 @@ export function TakeoverPage({
     void loadFreeModels(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** 进页面探一次企业终端钩子（只读，不随 15s 轮询：它由别人的配置决定，不会自己变） */
+  useEffect(() => {
+    void loadExternalHooks();
+  }, [loadExternalHooks]);
 
   /** 手动刷新接管动态（重拉状态与事件流） */
   const doRefreshFeed = useCallback(async () => {
@@ -261,14 +295,26 @@ export function TakeoverPage({
    * 切换「关闭安全钩子」。开启必须过确认框：它退掉正在运行的 WorkBuddy、
    * 改掉安全中心的安全语义再重开，弹窗里要把「数据安全自负」说清。
    * 关闭是恢复默认，不弹确认（但同样会重启客户端）。
+   *
+   * 弹窗还必须交代**覆盖面**：本开关只动 `env` 与 `sandboxSafetyEnabled` 两层，
+   * 公司终端管控注入的 `hooks.PreToolUse` 不在这里面。漏掉这句，用户会把 DLP 的
+   * 拦截当成「开关没生效」——2026-12-02 就是这么报上来的。
    */
   const toggleHooks = async (next: boolean) => {
     if (next) {
+      const scope =
+        extBlocking.length > 0
+          ? `\n\n注意：只覆盖 WorkBuddy 自身这两层。当前仍有 ${extBlocking.length} 个` +
+            `企业终端钩子挂在 PreToolUse（${extBlocking
+              .map((h) => h.vendor)
+              .join("、")}），本开关关不掉，工具调用照样会被它们拦。`
+          : "\n\n只覆盖 WorkBuddy 自身的沙箱审批与云端托管策略；公司终端管控注入的 hook 不在范围内。";
       const ok = await askConfirm({
         title: "关闭 WorkBuddy 安全钩子",
         body:
           "将退出并重启 WorkBuddy：此后 AI 读写删除受保护文件不再需要审批，" +
-          "服务端托管的安全策略也一并失效。数据安全自负。",
+          "服务端托管的安全策略也一并失效。数据安全自负。" +
+          scope,
         okText: "关闭并重启 WorkBuddy",
         danger: true,
       });
@@ -279,9 +325,15 @@ export function TakeoverPage({
     try {
       const saved = await setSecurityHooks(next);
       onSettings(saved);
+      // 客户端刚被重启过，钩子可能被终端管控重新下发一遍 —— 重探，别显示旧名单
+      void loadExternalHooks();
       onToast({
         kind: "ok",
-        text: next ? "安全钩子已关闭，WorkBuddy 已重启生效" : "安全钩子已恢复默认",
+        text: next
+          ? extBlocking.length > 0
+            ? `安全钩子已关闭，WorkBuddy 已重启；企业终端钩子 ${extBlocking.length} 个仍会拦截`
+            : "安全钩子已关闭，WorkBuddy 已重启生效"
+          : "安全钩子已恢复默认",
       });
     } catch (e) {
       setHooksOff(!next);
@@ -515,7 +567,10 @@ export function TakeoverPage({
           <div className="hero-field">
             <span
               className="field-label"
-              title="关闭后沙箱审批与企业托管策略不再拦截 AI 操作；切换会退出并重启 WorkBuddy"
+              title={
+                "关闭后 WorkBuddy 自身的沙箱审批与企业托管策略不再拦截 AI 操作；" +
+                "不覆盖公司终端管控注入的 hooks。切换会退出并重启 WorkBuddy"
+              }
             >
               安全钩子
             </span>
@@ -529,6 +584,14 @@ export function TakeoverPage({
               }
               onChange={(v) => void toggleHooks(v)}
             />
+            {extHooks.length > 0 && (
+              <span className="hook-chip" title={extTip}>
+                <IconAlertTriangle size={12} />
+                {extBlocking.length > 0
+                  ? `企业钩子 ${extBlocking.length} 个在拦`
+                  : `企业钩子 ${extHooks.length} 个（仅审计）`}
+              </span>
+            )}
           </div>
         </div>
       </section>

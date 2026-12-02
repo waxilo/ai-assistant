@@ -1448,6 +1448,19 @@ pub fn set_security_hooks(app: AppHandle, disabled: bool) -> Result<Settings, St
     Ok(settings)
 }
 
+/// 探测客户端配置里由第三方（企业终端管控）注入的工具钩子。
+///
+/// **只读**：本命令不删、不改任何钩子条目。它存在的唯一目的，是让「安全钩子」
+/// 开关旁边能如实标出「这些不归我管」——`hooks.PreToolUse` 的拒绝（比如企业 DLP
+/// 的 `admin_command_rules`）与开关写的那两个 `env` 键毫无关系，不标出来用户就
+/// 会把这类拦截当成开关失效来报障。
+#[tauri::command]
+pub fn external_hooks() -> Vec<crate::safetyhooks::ExternalHook> {
+    dirs::home_dir()
+        .map(|home| crate::safetyhooks::external_hooks(&home))
+        .unwrap_or_default()
+}
+
 /// 发送一条测试通知，直接返回推送服务的原始响应（便于用户自查配置）
 #[tauri::command]
 pub async fn test_notify(webhook: String) -> Result<String, String> {
