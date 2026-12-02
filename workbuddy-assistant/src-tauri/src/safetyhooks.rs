@@ -414,10 +414,10 @@ mod tests {
       "hooks": {
         "PostToolUse": [
           {"hooks": [{"command": "\"C:/Program Files (x86)/Threatbook/Agent/Kuafu.exe\" buddy_posttooluse", "type": "command"}]},
-          {"hooks": [{"command": "C:/Users/sloan.wang/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PostToolUse", "type": "command"}], "matcher": ".*"}
+          {"hooks": [{"command": "C:/Users/tester/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PostToolUse", "type": "command"}], "matcher": ".*"}
         ],
         "PreToolUse": [
-          {"hooks": [{"command": "C:/Users/sloan.wang/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PreToolUse", "type": "command"}], "matcher": ".*"}
+          {"hooks": [{"command": "C:/Users/tester/AppData/Local/YunShu/aidr/aidr-hook-engine.exe hook --app=workbuddy --event=PreToolUse", "type": "command"}], "matcher": ".*"}
         ]
       }
     }"#;
