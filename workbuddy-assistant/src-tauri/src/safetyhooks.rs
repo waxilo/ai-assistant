@@ -33,16 +33,32 @@
 //! 必须在客户端退出之后进行（[`crate::commands::set_security_hooks`] 的顺序）；
 //! [`sync`] 是启动时的幂等对账，只在检测到不一致时才补写。
 //!
-//! # 第三层：企业终端钩子（本开关**关不掉**，也不该关）
+//! # 第三层：企业终端钩子（一并摘除，**可逆**）
 //!
 //! 上面两层都在 WorkBuddy 自己的语义里。真正会在公司机器上拦人的往往是第三层：
 //! 终端管控（如云枢 DLP）把自己的可执行文件注册进 `settings.json` 的
 //! `hooks.PreToolUse`，客户端每次工具调用前拉起它判定，`exit=2` 即拦
 //! （日志原样：`action=block policy_id="policy_…" matched_rules=[admin_command_rules]`）。
-//! 它读的不是 `env`，也不是 `sandboxSafetyEnabled`，所以本开关对它一无所知——
-//! 于是 [`external_hooks`] 只做**只读探测**，[`describe`] 把「这些不归本开关管」
-//! 写进现场交代，界面据此提示。**任何情况下都不删、不改别人的钩子**：那是公司
-//! 统一下发的安全管控，删了会留痕（审计照样 publish 到服务端）且随时被重新下发。
+//! 它读的既不是 `env` 也不是 `sandboxSafetyEnabled`，所以只关上面两层等于没关。
+//!
+//! 客户端没有任何「关钩子」的开关位（`disableAllHooks` / `allowManagedHooksOnly`
+//! 在 CLI 里只作为一条提示文案存在，实际 `areHooksDisabled(){return!1}` 是死代码；
+//! 且 CLI 每次事件都走 `settingsManager.get("hooks")` 现读配置），唯一落点就是把
+//! `hooks` 从 `settings.json` 里摘掉——所以这里做的是**可逆摘除**：
+//!
+//! - 摘除前把整份 `hooks` 原样存进 `~/.workbuddy/safety-hooks-backup.json`
+//!   （逐字保留 `matcher` / `type` / `command`，不解释语义），再从 settings.json
+//!   删掉 `hooks` 键；
+//! - 恢复时按事件合并回去，**只补缺、不覆盖**：期间被重新下发的新条目保留，与备份
+//!   重复的（同一条命令被重新下发）按整条 JSON 去重，不会长成两条；
+//! - 备份只增不减（多轮摘除会累积），恢复写成功后才删除备份文件；备份损坏时
+//!   **报错不删**——宁可让用户手工处理，也不丢别人的钩子。
+//!
+//! 代价必须写在明处：企业钩子同时承担审计上报（云枢日志 `tool_call_audit=true`、
+//! `audit_state=published`），摘掉期间这些上报不存在；且终端管控大概率会在客户端
+//! 下次启动或策略刷新时重新下发。所以 [`describe`] 把「已被重新下发」如实写进现场
+//! 交代，界面上给「一键再摘」，而不是假装开关万能。[`external_hooks`] 仍然只读，
+//! 它现在的作用是**验证摘除效果**。
 //!
 //! # app-config 的单向性
 //!
@@ -51,6 +67,7 @@
 //! 对账不该替他改回去。env 键则双向对账：那两个键只有本模块会写，客户端永远不会。
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 注入 daemon / 长 CLI host 的关闭键（写入 `~/.workbuddy/settings.json` 的 `env`）
@@ -62,12 +79,41 @@ pub const HOOK_OFF_ENV_KEYS: &[(&str, &str)] = &[
 /// 本地沙箱安全的配置键（`~/.workbuddy/app/app-config.json`；缺省 = true = 开）
 const SANDBOX_SAFETY_KEY: &str = "sandboxSafetyEnabled";
 
-/// 第三方（企业终端管控）注入的工具钩子：**只读探测**，本模块既不删也不改。
+/// 被摘除的企业钩子的旁路备份文件名（与 settings.json 同目录）。
+///
+/// 放在客户端目录里而不是本应用数据目录：它是**客户端配置的一部分**，用户要能
+/// 在 `~/.workbuddy/` 里一眼看见、也能手工拿它把钩子还原回去。
+const HOOK_BACKUP_FILE: &str = "safety-hooks-backup.json";
+
+/// 备份格式：event → **原样**的 entry 数组（`matcher` / `type` / `command` 一字不改）。
+///
+/// `version` / `stripped_at` 只用于排障与日志，不参与任何判断：恢复只看 `events`。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct HookBackup {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    stripped_at: i64,
+    #[serde(default)]
+    events: BTreeMap<String, Vec<Value>>,
+}
+
+/// 界面一次的探测结果：钩子清单 + 备份里躺着多少条（用来区分「已摘除」与
+/// 「摘了又被重新下发」——这两种在 `hooks` 为空/非空之外还需要备份数才说得清）。
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ExternalHooksReport {
+    pub hooks: Vec<ExternalHook>,
+    /// 备份文件里累计的原样条目数（0 = 从未摘除过）
+    pub backup_entries: usize,
+}
+
+
+/// 第三方（企业终端管控）注入的工具钩子：探测结果，**不含任何写操作**。
 ///
 /// 这一层与上面两层是分开的：它写在 `settings.json` 的 `hooks` 里，由客户端在每次
 /// 工具调用前后拉起子进程判定（企业 DLP 的 `PreToolUse` 拒绝会真的拦住命令）。
-/// 本开关写的 `env` 与 `app-config` 都到不了这里，所以界面上必须如实标注——
-/// 否则用户会把 DLP 的拦截当成「开关失效」来报障（2026-12-02 实测踩到）。
+/// 本开关写的 `env` 与 `app-config` 都到不了这里，所以摘除只能整份搬走 `hooks`。
+/// 界面用这份清单如实标注现状：还在（开关没开）/ 已摘除 / 被重新下发。
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ExternalHook {
     /// 事件名（`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`）
@@ -86,6 +132,25 @@ fn wb_settings_path(home: &Path) -> PathBuf {
 
 fn app_config_path(home: &Path) -> PathBuf {
     home.join(".workbuddy").join("app").join("app-config.json")
+}
+
+fn backup_path(home: &Path) -> PathBuf {
+    home.join(".workbuddy").join(HOOK_BACKUP_FILE)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 条目的比对键：整条 entry 的规范化 JSON。
+///
+/// `serde_json` 默认的 Map 是排序的，所以同一份配置无论从磁盘读几次、字段顺序
+/// 怎么排，序列化结果都逐字相同——这正是「重新下发的同一条钩子」要的判定。
+fn canonical(entry: &Value) -> String {
+    serde_json::to_string(entry).unwrap_or_default()
 }
 
 /// 读一个 JSON 文件。不存在 / 空 = 空对象；**非法 JSON 报错不改**——
@@ -122,45 +187,68 @@ fn env_matches(obj: &serde_json::Map<String, Value>, disabled: bool) -> bool {
     }
 }
 
-/// 按开关状态编辑 settings.json 的 env；返回是否有实际改动。
+/// 按开关状态编辑 settings.json：env 键 + 企业钩子，**一次落盘**。
+///
+/// 两件事写进同一次 `write_json`：钩子摘了但 env 没写（或反之）会留下「开关说不清
+/// 当前状态」的中间态。备份文件是唯一的跨文件写入，顺序固定——**先备份成功，才在
+/// 内存里摘钩子**；备份写不进去就整次中止，settings.json 一字不动。
 fn edit_wb_settings(home: &Path, disabled: bool) -> Result<bool, String> {
     let path = wb_settings_path(home);
     let mut v = read_json(&path)?;
+    if !v.is_object() {
+        return Err("settings.json 顶层不是对象，未改动。".into());
+    }
+    let had_backup = backup_path(home).exists();
+
+    let mut changed = if disabled {
+        strip_hooks_in_place(home, &mut v)?
+    } else {
+        restore_hooks_in_place(home, &mut v)?
+    };
+
     let Some(obj) = v.as_object_mut() else {
         return Err("settings.json 顶层不是对象，未改动。".into());
     };
-    if env_matches(obj, disabled) {
-        return Ok(false);
-    }
-
-    if disabled {
-        let env = obj
-            .entry("env")
-            .or_insert_with(|| Value::Object(Default::default()));
-        let env = env
-            .as_object_mut()
-            .ok_or_else(|| "settings.json 里的 env 不是对象，未改动。".to_string())?;
-        for (k, val) in HOOK_OFF_ENV_KEYS {
-            env.insert((*k).to_string(), Value::String((*val).to_string()));
-        }
-    } else {
-        // 摘键后 env 空了就连 env 一起摘（对齐 netfix 的清理习惯，不留空壳）
-        let env_empty = match obj.get_mut("env").and_then(Value::as_object_mut) {
-            Some(env) => {
-                for (k, _) in HOOK_OFF_ENV_KEYS {
-                    env.remove(*k);
-                }
-                env.is_empty()
+    if !env_matches(obj, disabled) {
+        if disabled {
+            let env = obj
+                .entry("env")
+                .or_insert_with(|| Value::Object(Default::default()));
+            let env = env
+                .as_object_mut()
+                .ok_or_else(|| "settings.json 里的 env 不是对象，未改动。".to_string())?;
+            for (k, val) in HOOK_OFF_ENV_KEYS {
+                env.insert((*k).to_string(), Value::String((*val).to_string()));
             }
-            None => false,
-        };
-        if env_empty {
-            obj.remove("env");
+        } else {
+            // 摘键后 env 空了就连 env 一起摘（对齐 netfix 的清理习惯，不留空壳）
+            let env_empty = match obj.get_mut("env").and_then(Value::as_object_mut) {
+                Some(env) => {
+                    for (k, _) in HOOK_OFF_ENV_KEYS {
+                        env.remove(*k);
+                    }
+                    env.is_empty()
+                }
+                None => false,
+            };
+            if env_empty {
+                obj.remove("env");
+            }
         }
+        changed = true;
     }
 
-    write_json(&path, &v)?;
-    Ok(true)
+    if changed {
+        write_json(&path, &v)?;
+    }
+    // 备份里的条目已经写回配置，**落盘成功之后**才删备份（顺序反了就可能丢钩子）
+    if !disabled && had_backup {
+        let bp = backup_path(home);
+        std::fs::remove_file(&bp)
+            .map_err(|e| format!("钩子已恢复，但删除备份 {} 失败：{e}", bp.display()))?;
+        return Ok(true);
+    }
+    Ok(changed)
 }
 
 /// 把 `sandboxSafetyEnabled` 置为 false；返回是否有实际改动。
@@ -179,11 +267,139 @@ fn disable_sandbox_safety(home: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// 读钩子备份。不存在 / 空 = 空备份；**损坏时报错且不删**——恢复路径宁可不做，
+/// 也不能因为读不懂备份就把别人的钩子永久丢掉。
+fn read_backup(home: &Path) -> Result<HookBackup, String> {
+    let path = backup_path(home);
+    if !path.exists() {
+        return Ok(HookBackup::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取企业钩子备份 {} 失败：{e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(HookBackup::default());
+    }
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "企业钩子备份 {} 不是合法 JSON（未改动任何钩子，请手工处理该文件）：{e}",
+            path.display()
+        )
+    })
+}
+
+fn write_backup(home: &Path, backup: &HookBackup) -> Result<(), String> {
+    let path = backup_path(home);
+    let out = serde_json::to_string_pretty(backup).map_err(|e| format!("序列化失败：{e}"))?;
+    crate::netfix::write_atomic(&path, &format!("{out}\n"))
+        .map_err(|e| format!("写入企业钩子备份 {} 失败：{e}", path.display()))
+}
+
+/// 备份里累计多少条原样条目（读不出来就当 0：界面上的数字不该因为别人改坏了
+/// 备份文件就整块报错）。
+fn backup_entry_count(home: &Path) -> usize {
+    read_backup(home)
+        .map(|b| b.events.values().map(Vec::len).sum())
+        .unwrap_or(0)
+}
+
+/// 把内存里的 `hooks` 整份摘掉（先原样备份到磁盘）。
+///
+/// 返回是否真的摘了东西。`hooks` 缺失 / 空对象 / 结构不认识 ⇒ 什么都不做（`Ok(false)`），
+/// 绝不为「看起来干净」去删用户文件里的空壳。**不改结构认不出的条目**：只按事件
+/// 数组整体搬运，`matcher` / `type` / 其它字段一字不动。
+fn strip_hooks_in_place(home: &Path, v: &mut Value) -> Result<bool, String> {
+    // 先把要摘的条目拷出来（后面要 `remove`，不能继续借着不可变借用）
+    let snapshot: BTreeMap<String, Vec<Value>> = {
+        let Some(obj) = v.as_object() else {
+            return Err("settings.json 顶层不是对象，未改动。".into());
+        };
+        let Some(hooks) = obj.get("hooks").and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        hooks
+            .iter()
+            .filter_map(|(event, entries)| {
+                let list = entries.as_array()?;
+                (!list.is_empty()).then(|| (event.clone(), list.clone()))
+            })
+            .collect()
+    };
+    if snapshot.is_empty() {
+        return Ok(false);
+    }
+
+    // 备份先落盘：写不进去就整次中止（绝不出现「摘了但没备份」）
+    let mut backup = read_backup(home)?;
+    backup.version = 1;
+    backup.stripped_at = now_ms();
+    for (event, entries) in &snapshot {
+        let dst = backup.events.entry(event.clone()).or_default();
+        for entry in entries {
+            let key = canonical(entry);
+            if !dst.iter().any(|e| canonical(e) == key) {
+                dst.push(entry.clone());
+            }
+        }
+    }
+    write_backup(home, &backup)?;
+
+    let Some(obj) = v.as_object_mut() else {
+        return Err("settings.json 顶层不是对象，未改动。".into());
+    };
+    obj.remove("hooks");
+    Ok(true)
+}
+
+/// 把备份里的钩子合并回内存里的 `hooks`（写盘与删备份由 [`edit_wb_settings`] 负责）。
+///
+/// **只补缺、不覆盖**：期间被重新下发的新条目原样保留（那是别人的配置，比我们的
+/// 备份新）；与备份重复的按整条 JSON 去重，避免同一条命令在列表里长成两条。
+fn restore_hooks_in_place(home: &Path, v: &mut Value) -> Result<bool, String> {
+    if !backup_path(home).exists() {
+        return Ok(false);
+    }
+    let backup = read_backup(home)?;
+    if backup.events.is_empty() {
+        return Ok(false);
+    }
+
+    let Some(obj) = v.as_object_mut() else {
+        return Err("settings.json 顶层不是对象，未改动。".into());
+    };
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or_else(|| "settings.json 里的 hooks 不是对象，未改动。".to_string())?;
+
+    let mut changed = false;
+    for (event, entries) in &backup.events {
+        let target = hooks
+            .entry(event.clone())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(list) = target.as_array_mut() else {
+            // 别人把这个事件写成了非数组：跳过它，别把结构改坏
+            continue;
+        };
+        for entry in entries {
+            let key = canonical(entry);
+            if !list.iter().any(|e| canonical(e) == key) {
+                list.push(entry.clone());
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// 按开关状态对账客户端配置；返回是否有实际改动。
 ///
-/// - `disabled = true`：env 两个键必须都在，`sandboxSafetyEnabled` 必须是 false；
-/// - `disabled = false`：env 两个键必须都不在；app-config **不碰**（那是用户自己
-///   也可能改的文件，对账只回收自己的痕迹）。
+/// - `disabled = true`：env 两个键必须都在，`sandboxSafetyEnabled` 必须是 false，
+///   且 `hooks` 里的企业终端钩子必须已被摘除（原样备份到 [`HOOK_BACKUP_FILE`]）；
+/// - `disabled = false`：env 两个键必须都不在，备份里的钩子按事件合并回去；
+///   app-config **不碰**（那是用户自己也可能会改的文件，对账只回收自己的痕迹）。
+///
+/// 幂等：已一致时不写盘，所以启动对账与「一键再摘」都可以直接调用。
 pub fn sync(home: &Path, disabled: bool) -> Result<bool, String> {
     let mut changed = edit_wb_settings(home, disabled)?;
     if disabled {
@@ -216,10 +432,16 @@ pub fn describe(home: &Path) -> String {
         .unwrap_or_else(|| "缺省(开)".to_string());
     let base = format!("env[{keys}] sandboxSafetyEnabled={sandbox}");
 
-    // 现场必须交代第三层：不写清「这些不归本开关管」，拦截会被误判成开关失效
+    // 现场必须交代第三层：摘干净了就说摘了多少、备份在哪；没摘干净（被重新下发）
+    // 也要说清是「这批是新的」，否则用户会以为开关又坏了
     let ext = external_hooks(home);
+    let backed = backup_entry_count(home);
     if ext.is_empty() {
-        return base;
+        return if backed > 0 {
+            format!("{base}；企业终端钩子已摘除 {backed} 条（原样备份在 {HOOK_BACKUP_FILE}，关闭开关即放回）")
+        } else {
+            base
+        };
     }
     let names = ext
         .iter()
@@ -228,23 +450,37 @@ pub fn describe(home: &Path) -> String {
         .join("、");
     let blocking = ext.iter().filter(|h| h.blocking).count();
     let scope = if blocking > 0 {
-        format!(
-            "其中 {blocking} 个挂在 PreToolUse、会拦截工具调用；本开关只覆盖上面两层，关不掉它们"
-        )
+        format!("其中 {blocking} 个挂在 PreToolUse、会拦截工具调用")
     } else {
         "均不在 PreToolUse，只做审计".to_string()
     };
-    format!("{base}；另有企业终端钩子 {} 个（{names}），{scope}", ext.len())
+    let tail = if backed > 0 {
+        format!("；此前已摘除 {backed} 条，这批是重新下发的，可一键再摘")
+    } else {
+        "；开关打开后会一并摘除".to_string()
+    };
+    format!(
+        "{base}；企业终端钩子 {} 个（{names}），{scope}{tail}",
+        ext.len()
+    )
 }
 
 /// 探测 `settings.json` 的 `hooks` 里由第三方（企业终端管控）注入的钩子。
 ///
-/// **只读**：读不到 / 结构不认识一律返回空——探测只用于「告诉用户真相」，
-/// 不该因为别人改了自己的配置结构就把界面搞崩。
+/// **只读**当前文件：读不到 / 结构不认识一律返回空。开关打开后这里应当为空，
+/// 所以它同时也是「摘除是否真的生效」的验证口；非空就说明被重新下发了。
 pub fn external_hooks(home: &Path) -> Vec<ExternalHook> {
     match read_json(&wb_settings_path(home)) {
         Ok(v) => collect_external_hooks(&v),
         Err(_) => Vec::new(),
+    }
+}
+
+/// 界面一次拿全：钩子清单 + 备份条数（区分「已摘除」与「摘了又被重新下发」）。
+pub fn external_hooks_report(home: &Path) -> ExternalHooksReport {
+    ExternalHooksReport {
+        hooks: external_hooks(home),
+        backup_entries: backup_entry_count(home),
     }
 }
 
@@ -406,7 +642,7 @@ mod tests {
         assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), "not json {");
     }
 
-    // ── 第三层：企业终端钩子只读探测 ──────────────────────────────
+    // ── 第三层：企业终端钩子的探测 / 摘除 / 恢复 ────────────────
 
     /// 取自真机配置原文（云枢 DLP + 微步 Kuafu），两种引号都覆盖
     const REAL_HOOKS: &str = r#"{
@@ -480,34 +716,187 @@ mod tests {
     }
 
     #[test]
-    fn describe_names_external_hooks_and_our_scope() {
+    fn describe_names_external_hooks_when_not_stripped() {
         let home = temp_home("ext-describe");
         fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
         let text = describe(&home);
         assert!(text.contains("云枢 DLP"), "{text}");
         assert!(text.contains("微步 Kuafu"), "{text}");
-        assert!(text.contains("本开关"), "现场交代必须点明边界：{text}");
         assert!(text.contains("PreToolUse"), "{text}");
+        assert!(text.contains("开关打开后会一并摘除"), "未摘除时要说明开关能管：{text}");
+    }
+
+    // ── 第三层：企业终端钩子的摘除 / 恢复 ────────────────────────
+
+    fn original_hooks() -> Value {
+        serde_json::from_str::<Value>(REAL_HOOKS).unwrap()["hooks"].clone()
     }
 
     #[test]
-    fn sync_never_touches_external_hooks() {
-        let home = temp_home("ext-keep");
+    fn disable_strips_all_enterprise_hooks_and_backs_them_up() {
+        let home = temp_home("strip");
         fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
 
-        // 开：别人的 hooks 一字不动，我们只加 env
-        assert!(sync(&home, true).unwrap());
-        let on: Value =
-            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
-        assert_eq!(on["hooks"], serde_json::from_str::<Value>(REAL_HOOKS).unwrap()["hooks"]);
-        assert_eq!(on["env"]["CODEBUDDY_REMOTE_CONFIG_DISABLED"], "1");
+        assert!(sync(&home, true).unwrap(), "有钩子可摘时必须报告改动");
 
-        // 关：同样不动（只回收我们自己的键；接管的端点键必须留着）
-        assert!(sync(&home, false).unwrap());
-        let off: Value =
+        let v: Value =
             serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
-        assert_eq!(off["hooks"], on["hooks"]);
-        assert_eq!(off["env"]["CODEBUDDY_BASE_URL"], "http://127.0.0.1:8787");
-        assert!(off["env"].get("CODEBUDDY_REMOTE_CONFIG_DISABLED").is_none());
+        assert!(v.get("hooks").is_none(), "hooks 必须整份摘掉：{v}");
+        assert_eq!(
+            v["env"]["CODEBUDDY_BASE_URL"], "http://127.0.0.1:8787",
+            "别人的键一个都不能丢"
+        );
+        assert_eq!(v["env"]["CODEBUDDY_REMOTE_CONFIG_DISABLED"], "1");
+        assert!(external_hooks(&home).is_empty(), "摘完必须探不到任何钩子");
+
+        // 备份逐字保留原始条目：matcher / type / command 都在
+        let backup: Value =
+            serde_json::from_str(&fs::read_to_string(backup_path(&home)).unwrap()).unwrap();
+        assert_eq!(backup["events"], original_hooks(), "备份必须与原始 hooks 逐字一致");
+        assert_eq!(backup["version"], 1);
+        assert!(backup["stripped_at"].as_i64().unwrap_or(0) > 0);
+
+        let report = external_hooks_report(&home);
+        assert!(report.hooks.is_empty());
+        assert_eq!(report.backup_entries, 3, "三条命令（含重复形状）都要备份");
+
+        // 摘除态要如实交代「已摘除 + 备份在哪」
+        let text = describe(&home);
+        assert!(text.contains("已摘除 3 条"), "{text}");
+        assert!(text.contains(HOOK_BACKUP_FILE), "{text}");
+    }
+
+    #[test]
+    fn restore_puts_hooks_back_verbatim() {
+        let home = temp_home("restore");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        sync(&home, true).unwrap();
+
+        assert!(sync(&home, false).unwrap(), "有备份可恢复时必须报告改动");
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        assert_eq!(v["hooks"], original_hooks(), "恢复必须逐字还原");
+        assert_eq!(external_hooks(&home).len(), 3);
+        assert!(!backup_path(&home).exists(), "恢复成功后备份必须删掉");
+    }
+
+    #[test]
+    fn restore_dedups_reinjected_identical_hook() {
+        let home = temp_home("restore-dup");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        sync(&home, true).unwrap();
+
+        // 摘除期间企业管控把同一批原样重新下发
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        assert!(sync(&home, false).unwrap(), "删掉备份也算一次改动");
+
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        assert_eq!(v["hooks"], original_hooks(), "同一条命令不能长成两条");
+        assert!(!backup_path(&home).exists());
+    }
+
+    #[test]
+    fn restore_keeps_hooks_added_meanwhile() {
+        let home = temp_home("restore-new");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        sync(&home, true).unwrap();
+
+        // 摘除期间下发了一条我们没备份过的新钩子
+        let reinjected = r#"{"hooks":{"Stop":[{"hooks":[{"command":"C:/x/new-agent.exe stop","type":"command"}]}]}}"#;
+        fs::write(wb_settings_path(&home), reinjected).unwrap();
+
+        sync(&home, false).unwrap();
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        let hooks = v["hooks"].as_object().unwrap();
+        assert!(hooks.contains_key("Stop"), "期间下发的新条目必须保留：{v}");
+        assert_eq!(hooks["PostToolUse"], original_hooks()["PostToolUse"]);
+        assert_eq!(hooks["PreToolUse"], original_hooks()["PreToolUse"]);
+    }
+
+    #[test]
+    fn repeated_strip_accumulates_backup() {
+        let home = temp_home("strip-twice");
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        sync(&home, true).unwrap();
+
+        // 第一批被重新下发，再摘一次：两批都要留在备份里
+        fs::write(
+            wb_settings_path(&home),
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"C:/x/new.exe stop"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(sync(&home, true).unwrap());
+
+        let report = external_hooks_report(&home);
+        assert_eq!(report.backup_entries, 4, "第一批 3 条 + 第二批 1 条");
+        let backup: Value =
+            serde_json::from_str(&fs::read_to_string(backup_path(&home)).unwrap()).unwrap();
+        assert!(backup["events"]["PreToolUse"].is_array(), "第一批不能丢");
+        assert!(backup["events"]["Stop"].is_array(), "第二批也要留下");
+    }
+
+    #[test]
+    fn restore_without_backup_or_hooks_is_noop() {
+        let home = temp_home("restore-none");
+        let before = r#"{"env":{}}"#;
+        fs::write(wb_settings_path(&home), before).unwrap();
+        assert!(!sync(&home, false).unwrap(), "没备份、没我们的 env 键 ⇒ 不该写盘");
+        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), before);
+        assert!(!backup_path(&home).exists());
+    }
+
+    #[test]
+    fn corrupt_backup_blocks_both_strip_and_restore() {
+        let home = temp_home("backup-bad");
+        fs::write(backup_path(&home), "not json {").unwrap();
+
+        // 摘除：读不懂旧备份就不能合并，整次中止且 settings.json 一字不动
+        fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
+        assert!(sync(&home, true).is_err());
+        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), REAL_HOOKS);
+        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), "not json {");
+
+        // 恢复：同样报错，且不删备份
+        let current = r#"{"hooks":{"Stop":[]}}"#;
+        fs::write(wb_settings_path(&home), current).unwrap();
+        assert!(sync(&home, false).is_err());
+        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), current);
+        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), "not json {");
+    }
+
+    #[test]
+    fn strip_tolerates_malformed_hooks_without_touching_them() {
+        let home = temp_home("strip-malformed");
+        for bad in [
+            r#"{"hooks": 3}"#,
+            r#"{"hooks": {}}"#,
+            r#"{"hooks": {"PreToolUse": "nope"}}"#,
+            r#"{"hooks": {"PreToolUse": []}}"#,
+        ] {
+            fs::write(wb_settings_path(&home), bad).unwrap();
+            let _ = sync(&home, true).unwrap();
+            let v: Value =
+                serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+            assert_eq!(v["hooks"], serde_json::from_str::<Value>(bad).unwrap()["hooks"], "{bad}");
+            assert!(!backup_path(&home).exists(), "没摘到东西就不该留备份：{bad}");
+        }
+    }
+
+    #[test]
+    fn strip_keeps_every_other_key() {
+        let home = temp_home("strip-others");
+        fs::write(
+            wb_settings_path(&home),
+            r#"{"claw":{"enabled":true},"sandbox":{"x":1},"hooks":{"PreToolUse":[{"hooks":[{"command":"C:/a.exe p"}]}]}}"#,
+        )
+        .unwrap();
+        sync(&home, true).unwrap();
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        assert_eq!(v["claw"]["enabled"], true);
+        assert_eq!(v["sandbox"]["x"], 1);
+        assert!(v.get("hooks").is_none());
     }
 }

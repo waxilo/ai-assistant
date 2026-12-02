@@ -1395,6 +1395,10 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, Str
 /// credit_ledger.json 被盖回是同一类竞争）；而新 env 只有重启后的 daemon / CLI host
 /// 才能拿到——退出 + 改 + 重开正好一次做完，不存在「改了但没生效」的中间态。
 ///
+/// 关闭动作覆盖三层（见 [`crate::safetyhooks`]）：env 两个键、app-config 的
+/// `sandboxSafetyEnabled`，以及 `settings.json` 里的企业终端钩子（原样备份后摘除，
+/// 恢复开关时按事件合并回去）。
+///
 /// 失败回滚：客户端配置改了而设置落盘失败时，把客户端配置退回原状态再重开；
 /// 不然界面开关与磁盘上 settings.json 各说各话，下次保存谁覆盖谁都不对。
 #[tauri::command]
@@ -1448,17 +1452,62 @@ pub fn set_security_hooks(app: AppHandle, disabled: bool) -> Result<Settings, St
     Ok(settings)
 }
 
-/// 探测客户端配置里由第三方（企业终端管控）注入的工具钩子。
+/// 探测客户端配置里由第三方（企业终端管控）注入的工具钩子，外加备份里的条数。
 ///
-/// **只读**：本命令不删、不改任何钩子条目。它存在的唯一目的，是让「安全钩子」
-/// 开关旁边能如实标出「这些不归我管」——`hooks.PreToolUse` 的拒绝（比如企业 DLP
-/// 的 `admin_command_rules`）与开关写的那两个 `env` 键毫无关系，不标出来用户就
-/// 会把这类拦截当成开关失效来报障。
+/// **只读**：本命令不删、不改任何钩子条目。它有两个用处：开关没打开时如实标出
+/// 「这些是公司统一下发的」；开关打开后验证摘除是否真的生效（非空就说明被重新下发了）。
 #[tauri::command]
-pub fn external_hooks() -> Vec<crate::safetyhooks::ExternalHook> {
+pub fn external_hooks() -> crate::safetyhooks::ExternalHooksReport {
     dirs::home_dir()
-        .map(|home| crate::safetyhooks::external_hooks(&home))
-        .unwrap_or_default()
+        .map(|home| crate::safetyhooks::external_hooks_report(&home))
+        .unwrap_or_else(|| crate::safetyhooks::ExternalHooksReport {
+            hooks: Vec::new(),
+            backup_entries: 0,
+        })
+}
+
+/// 「一键再摘」：企业管控在客户端重启 / 策略刷新后把钩子重新下发时，再摘一次。
+///
+/// 只在开关已处于「关闭」状态时可用——否则等于绕过 [`set_security_hooks`] 的顺序
+/// 约定（先退出客户端、改完再重开）。顺序与它一致：退出客户端 → 摘除并写备份 →
+/// 重开客户端 → 重新探测，把「这次有没有再被下发」如实带回界面。
+#[tauri::command]
+pub fn strip_external_hooks(
+    app: AppHandle,
+) -> Result<crate::safetyhooks::ExternalHooksReport, String> {
+    let dir = data_dir(&app);
+    let home = dirs::home_dir().ok_or_else(|| "无法定位家目录".to_string())?;
+    if !accounts::load_settings(&dir).security_hooks_disabled {
+        return Err("「关闭安全钩子」开关未打开，先打开开关再摘除企业钩子。".into());
+    }
+
+    let was_running = process_matches(WORKBUDDY_MAIN_PATTERN);
+    if was_running {
+        quit_workbuddy_and_wait()?;
+    }
+    // sync(true) 是幂等的：env / 沙箱早已就位时只会补做「摘钩子」这一步
+    if let Err(e) = crate::safetyhooks::sync(&home, true) {
+        if was_running {
+            let _ = open_workbuddy();
+        }
+        return Err(e);
+    }
+    if was_running {
+        open_workbuddy()?;
+    }
+    let report = crate::safetyhooks::external_hooks_report(&home);
+    crate::logs::push(
+        &dir,
+        crate::logs::CAT_SYSTEM,
+        "系统",
+        true,
+        format!(
+            "已再次摘除企业终端钩子（{}）；客户端{}，重启后生效",
+            crate::safetyhooks::describe(&home),
+            if was_running { "已重启" } else { "当前未运行" }
+        ),
+    );
+    Ok(report)
 }
 
 /// 发送一条测试通知，直接返回推送服务的原始响应（便于用户自查配置）

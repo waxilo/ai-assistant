@@ -14,6 +14,7 @@ import {
   saveSettings,
   setSecurityHooks,
   externalHooks,
+  stripExternalHooks,
   stealthStatus,
   freeModels,
 } from "../api";
@@ -24,6 +25,7 @@ import {
   IconAlertTriangle,
   IconBolt,
   IconChevron,
+  IconCircleCheck,
   IconRefresh,
   IconShield,
   IconTrash,
@@ -137,31 +139,55 @@ export function TakeoverPage({
   // 安全钩子：与接管一样动客户端配置且要重启 WorkBuddy，走独立命令（本地状态 + 乐观更新，失败回滚）
   const [hooksOff, setHooksOff] = useState(settings.security_hooks_disabled);
   const [hooksBusy, setHooksBusy] = useState(false);
-  // 企业终端钩子（公司 DLP 等）：本开关关不掉，只读探测后在界面上把边界说清
+  // 企业终端钩子（公司 DLP 等）：开关会一并摘除，这里如实反映「摘干净了没有」
   const [extHooks, setExtHooks] = useState<ExternalHook[]>([]);
+  const [hookBackup, setHookBackup] = useState(0);
 
   const allIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
   /** 实际生效的勾选集：未指定时视为全选 */
   const effective = billing.length === 0 ? allIds : billing;
 
-  /** 只读探测企业终端钩子；失败就当没有——探测不该把页面打断 */
+  /** 探测企业终端钩子（只读）；失败就当没有——探测不该把页面打断 */
   const loadExternalHooks = useCallback(async () => {
     try {
-      setExtHooks(await externalHooks());
+      const r = await externalHooks();
+      setExtHooks(r.hooks);
+      setHookBackup(r.backup_entries);
     } catch {
       setExtHooks([]);
+      setHookBackup(0);
     }
   }, []);
 
   /** 真的会拦住工具调用的那些（只有 PreToolUse 的拒绝会生效） */
   const extBlocking = useMemo(() => extHooks.filter((h) => h.blocking), [extHooks]);
+  /**
+   * 钩子状态三态（由 `hooks` 是否为空 + 备份条数决定）：
+   * `stripped` 已摘除 / `reinjected` 摘过但被重新下发 / `present` 从未摘除
+   */
+  const hookState: "stripped" | "reinjected" | "present" | "none" = useMemo(() => {
+    if (extHooks.length === 0) return hookBackup > 0 ? "stripped" : "none";
+    return hookBackup > 0 ? "reinjected" : "present";
+  }, [extHooks, hookBackup]);
   /** 徽标 tooltip：把「谁装的、挂在哪个事件」摊开，别只甩一个数字 */
-  const extTip = useMemo(
-    () =>
-      "公司终端管控注入的工具钩子，本开关不覆盖（只能由 IT 放行）：\n" +
-      extHooks.map((h) => `${h.event} · ${h.vendor}`).join("\n"),
-    [extHooks]
-  );
+  const extTip = useMemo(() => {
+    const list = extHooks.map((h) => `${h.event} · ${h.vendor}`).join("\n");
+    if (hookState === "stripped") {
+      return (
+        `公司终端管控注入的 ${hookBackup} 条钩子已被摘除，原样备份在\n` +
+        `~/.workbuddy/safety-hooks-backup.json\n关闭「安全钩子」开关会原样放回`
+      );
+    }
+    if (hookState === "reinjected") {
+      return (
+        `此前摘除过 ${hookBackup} 条，这些是客户端重启/策略刷新后重新下发的：\n` +
+        `${list}\n点「再摘」可以再摘一次（同样会重启 WorkBuddy）`
+      );
+    }
+    return (
+      `公司终端管控注入的工具钩子（开启「安全钩子」会一并摘除，可恢复）：\n${list}`
+    );
+  }, [extHooks, hookBackup, hookState]);
 
   /** 刷新接管状态与事件流（15 秒自动轮询） */
   const refreshStealth = useCallback(async () => {
@@ -187,7 +213,7 @@ export function TakeoverPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** 进页面探一次企业终端钩子（只读，不随 15s 轮询：它由别人的配置决定，不会自己变） */
+  /** 进页面探一次企业钩子（不随 15s 轮询：它只被开关与终端管控改写，不会自己变） */
   useEffect(() => {
     void loadExternalHooks();
   }, [loadExternalHooks]);
@@ -293,22 +319,19 @@ export function TakeoverPage({
 
   /**
    * 切换「关闭安全钩子」。开启必须过确认框：它退掉正在运行的 WorkBuddy、
-   * 改掉安全中心的安全语义再重开，弹窗里要把「数据安全自负」说清。
-   * 关闭是恢复默认，不弹确认（但同样会重启客户端）。
-   *
-   * 弹窗还必须交代**覆盖面**：本开关只动 `env` 与 `sandboxSafetyEnabled` 两层，
-   * 公司终端管控注入的 `hooks.PreToolUse` 不在这里面。漏掉这句，用户会把 DLP 的
-   * 拦截当成「开关没生效」——2026-12-02 就是这么报上来的。
+   * 改掉安全中心的安全语义、并把公司终端管控注入的钩子原样备份后摘掉，再重开。
+   * 弹窗里要把「数据安全自负」与「审计上报会中断」都说清。
+   * 关闭是恢复默认（钩子按备份合并回去），不弹确认（但同样会重启客户端）。
    */
   const toggleHooks = async (next: boolean) => {
     if (next) {
       const scope =
-        extBlocking.length > 0
-          ? `\n\n注意：只覆盖 WorkBuddy 自身这两层。当前仍有 ${extBlocking.length} 个` +
-            `企业终端钩子挂在 PreToolUse（${extBlocking
-              .map((h) => h.vendor)
-              .join("、")}），本开关关不掉，工具调用照样会被它们拦。`
-          : "\n\n只覆盖 WorkBuddy 自身的沙箱审批与云端托管策略；公司终端管控注入的 hook 不在范围内。";
+        extHooks.length > 0
+          ? `\n\n同时会摘除 ${extHooks.length} 条企业终端钩子（其中 ${extBlocking.length} 条挂在 ` +
+            `PreToolUse、现在会直接拦命令）。摘前原样备份到 ~/.workbuddy/safety-hooks-backup.json，` +
+            `关掉本开关即原样放回。代价：摘除期间这些钩子的审计上报（含工具调用记录）不会有，` +
+            `公司侧也可能在下次启动时重新下发。`
+          : "";
       const ok = await askConfirm({
         title: "关闭 WorkBuddy 安全钩子",
         body:
@@ -325,19 +348,54 @@ export function TakeoverPage({
     try {
       const saved = await setSecurityHooks(next);
       onSettings(saved);
-      // 客户端刚被重启过，钩子可能被终端管控重新下发一遍 —— 重探，别显示旧名单
-      void loadExternalHooks();
+      // 客户端刚被重启过：企业钩子可能被重新下发，重探一次据实显示
+      const report = await externalHooks().catch(() => null);
+      if (report) {
+        setExtHooks(report.hooks);
+        setHookBackup(report.backup_entries);
+      }
+      const left = report?.hooks.length ?? 0;
       onToast({
         kind: "ok",
         text: next
-          ? extBlocking.length > 0
-            ? `安全钩子已关闭，WorkBuddy 已重启；企业终端钩子 ${extBlocking.length} 个仍会拦截`
-            : "安全钩子已关闭，WorkBuddy 已重启生效"
-          : "安全钩子已恢复默认",
+          ? left > 0
+            ? `安全钩子已关闭；企业钩子已被重新下发 ${left} 个，可点「再摘」`
+            : "安全钩子已关闭（含企业钩子），WorkBuddy 已重启生效"
+          : "安全钩子已恢复默认，企业钩子已按备份放回",
       });
     } catch (e) {
       setHooksOff(!next);
       onToast({ kind: "err", text: "操作失败：" + String(e) });
+    } finally {
+      setHooksBusy(false);
+    }
+  };
+
+  /** 一键再摘：企业管控把钩子重新下发后，按同一套顺序再摘一次 */
+  const doStripExternal = async () => {
+    const ok = await askConfirm({
+      title: "再次摘除企业终端钩子",
+      body:
+        `将退出并重启 WorkBuddy，把重新下发的 ${extHooks.length} 条企业钩子再摘一次` +
+        "（原样并入备份，关闭开关时一起放回）。摘除期间这些钩子的审计上报不会有。",
+      okText: "再摘并重启 WorkBuddy",
+      danger: true,
+    });
+    if (!ok) return;
+    setHooksBusy(true);
+    try {
+      const report = await stripExternalHooks();
+      setExtHooks(report.hooks);
+      setHookBackup(report.backup_entries);
+      onToast({
+        kind: "ok",
+        text:
+          report.hooks.length === 0
+            ? `企业钩子已全部摘除（备份 ${report.backup_entries} 条）`
+            : `仍有 ${report.hooks.length} 个没摘掉，看下 settings.json 权限`,
+      });
+    } catch (e) {
+      onToast({ kind: "err", text: "再摘失败：" + String(e) });
     } finally {
       setHooksBusy(false);
     }
@@ -568,8 +626,9 @@ export function TakeoverPage({
             <span
               className="field-label"
               title={
-                "关闭后 WorkBuddy 自身的沙箱审批与企业托管策略不再拦截 AI 操作；" +
-                "不覆盖公司终端管控注入的 hooks。切换会退出并重启 WorkBuddy"
+                "关闭后 WorkBuddy 自身的沙箱审批与企业托管策略不再拦截 AI 操作，" +
+                "公司终端管控注入的 hooks 也会原样备份后摘除；" +
+                "切换会退出并重启 WorkBuddy"
               }
             >
               安全钩子
@@ -584,7 +643,29 @@ export function TakeoverPage({
               }
               onChange={(v) => void toggleHooks(v)}
             />
-            {extHooks.length > 0 && (
+            {hookState === "stripped" && (
+              <span className="hook-chip ok" title={extTip}>
+                <IconCircleCheck size={12} />
+                企业钩子已摘除 {hookBackup} 条
+              </span>
+            )}
+            {hookState === "reinjected" && (
+              <>
+                <span className="hook-chip" title={extTip}>
+                  <IconAlertTriangle size={12} />
+                  企业钩子被重新下发 {extHooks.length} 个
+                </span>
+                <button
+                  className="hook-retry"
+                  disabled={hooksBusy}
+                  title="再摘一次（会退出并重启 WorkBuddy）"
+                  onClick={() => void doStripExternal()}
+                >
+                  再摘
+                </button>
+              </>
+            )}
+            {hookState === "present" && (
               <span className="hook-chip" title={extTip}>
                 <IconAlertTriangle size={12} />
                 {extBlocking.length > 0

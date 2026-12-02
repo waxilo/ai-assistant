@@ -18,7 +18,7 @@ import type {
   StealthStatus,
   JournalEvent,
   FreeModelsReport,
-  ExternalHook,
+  ExternalHooksReport,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -134,20 +134,28 @@ export const applySettings = (settings: Settings) =>
 /**
  * 切换「关闭 WorkBuddy 安全钩子」。
  *
- * 顺序是退出 WorkBuddy → 改客户端配置（settings.json 的 env + app-config 的
- * sandboxSafetyEnabled）→ 落盘 → 重开客户端。必须在客户端退出后改：它握着
+ * 顺序是退出 WorkBuddy → 改客户端配置（settings.json 的 env 与企业钩子、app-config
+ * 的 sandboxSafetyEnabled）→ 落盘 → 重开客户端。必须在客户端退出后改：它握着
  * settings.json 的内存副本会整份写回，运行中改等于白写。
  */
 export const setSecurityHooks = (disabled: boolean) =>
   invoke<Settings>("set_security_hooks", { disabled });
 
 /**
- * 只读探测客户端配置里第三方（企业终端管控）注入的工具钩子。
+ * 探测客户端配置里第三方（企业终端管控）注入的工具钩子，以及备份条数。
  *
- * 用于在「安全钩子」开关旁标注边界：`hooks.PreToolUse` 的拒绝来自公司 DLP，
- * 与开关写的 `env` 无关，本开关关不掉。**只读**——不会删改任何钩子条目。
+ * 开关打开后这里应当为空；**非空就说明被重新下发了**（界面给一键再摘）。
  */
-export const externalHooks = () => invoke<ExternalHook[]>("external_hooks");
+export const externalHooks = () =>
+  invoke<ExternalHooksReport>("external_hooks");
+
+/**
+ * 一键再摘：企业管控在客户端重启 / 策略刷新后重新下发钩子时，再摘一次。
+ *
+ * 仅在「关闭安全钩子」开关已打开时可用；同样会退出并重启 WorkBuddy。
+ */
+export const stripExternalHooks = () =>
+  invoke<ExternalHooksReport>("strip_external_hooks");
 
 /** 发一条测试通知，返回推送服务的原始响应 */
 export const testNotify = (webhook: string) =>

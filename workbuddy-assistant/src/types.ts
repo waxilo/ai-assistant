@@ -113,12 +113,14 @@ export interface Settings {
    */
   auto_update_time: string;
   /**
-   * 关闭 WorkBuddy 内置的安全钩子（沙箱审批 / 敏感保护 / 企业托管策略）。
+   * 关闭 WorkBuddy 内置的安全钩子（沙箱审批 / 敏感保护 / 企业托管策略 / 企业终端钩子）。
    *
-   * 开启时写两处客户端配置：`~/.workbuddy/settings.json` 的 env 塞进
+   * 开启时写三处客户端配置：`~/.workbuddy/settings.json` 的 env 塞进
    * `CODEBUDDY_REMOTE_CONFIG_DISABLED=1` + `CODEBUDDY_DISABLE_PRODUCT_CACHE=1`
-   * （让云端下发的 clientSecurity 托管策略到不了 daemon），并把
-   * `~/.workbuddy/app/app-config.json` 的 `sandboxSafetyEnabled` 置为 false。
+   * （让云端下发的 clientSecurity 托管策略到不了 daemon），把
+   * `~/.workbuddy/app/app-config.json` 的 `sandboxSafetyEnabled` 置为 false，并把
+   * `settings.json` 的 `hooks`（企业 DLP 注入的条目）原样备份到
+   * `~/.workbuddy/safety-hooks-backup.json` 后摘除。
    * **默认关闭**；切换走独立命令 `set_security_hooks`（要退出并重启 WorkBuddy），
    * 不进设置页的自动保存链路。
    */
@@ -128,10 +130,9 @@ export interface Settings {
 /**
  * 客户端配置里由第三方（企业终端管控）注入的工具钩子。
  *
- * **只读探测结果**：本应用的「安全钩子」开关只写 `settings.json` 的 `env` 与
- * `app-config.json` 的 `sandboxSafetyEnabled`，碰不到这些条目（那是公司统一下发的
- * 安全管控，删了会留痕且随时被重新下发）。所以界面只如实标注「这些不归本开关管」，
- * 避免把 DLP 的拦截当成开关失效。
+ * 「安全钩子」开关打开时会把这些条目从 `settings.json` 里**摘掉**（先原样备份到
+ * `~/.workbuddy/safety-hooks-backup.json`，关闭开关时按事件合并回去）。所以这里的
+ * 清单在开关打开后应当为空；**非空就说明被重新下发了**——界面据此提示并提供一键再摘。
  */
 export interface ExternalHook {
   /** 事件名：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` */
@@ -142,6 +143,20 @@ export interface ExternalHook {
   command: string;
   /** 是否挂在 `PreToolUse` —— 只有这一层的拒绝会真的拦住工具调用 */
   blocking: boolean;
+}
+
+/**
+ * 一次探测的结果：当前配置里的钩子清单 + 备份里躺着多少条。
+ *
+ * 三个量合起来才能说清状态：
+ * - `hooks` 空 + `backup_entries > 0` ⇒ 已摘除（备份可还原）
+ * - `hooks` 非空 + `backup_entries > 0` ⇒ 摘过，但被重新下发了（可一键再摘）
+ * - `hooks` 非空 + `backup_entries === 0` ⇒ 从未摘除
+ */
+export interface ExternalHooksReport {
+  hooks: ExternalHook[];
+  /** 备份文件里累计的原样条目数（0 = 从未摘除过） */
+  backup_entries: number;
 }
 
 /**

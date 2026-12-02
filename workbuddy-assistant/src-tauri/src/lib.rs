@@ -65,10 +65,11 @@ pub fn run() {
                 // 只影响「从本机凭证导入」这一条路：拿不到密钥就明确报错，而不是静默导不出。
                 atrest::init(dir);
             }
-            // 安全钩子对账：客户端可能在自己的安全中心里把沙箱改回去，或运行中
-            // 整份写回 settings.json 盖掉我们写入的键。开关说了算，不一致才补写
-            // （幂等，不制造无谓写入）。此刻不重启客户端——env 的生效仍以
-            // 下一次客户端重启为准，与接管 sweep 的时机约定一致。
+            // 安全钩子对账：客户端可能在自己的安全中心里把沙箱改回去、运行中整份写回
+            // settings.json 盖掉我们写入的键，企业终端管控也可能把钩子重新下发。开关说了算，
+            // 不一致才补写（幂等，不制造无谓写入）。此刻不重启客户端——env 的生效仍以
+            // 下一次客户端重启为准；钩子是每次事件现读配置，补写即可（可能被客户端写回，
+            // 界面上会如实显示「已被重新下发」）。
             if let (Ok(dir), Some(home)) = (commands::try_data_dir(app.handle()), dirs::home_dir()) {
                 let disabled = accounts::load_settings(&dir).security_hooks_disabled;
                 match safetyhooks::sync(&home, disabled) {
@@ -136,8 +137,9 @@ pub fn run() {
             commands::apply_settings,
             // 安全钩子切换：退出客户端 → 改配置 → 重开，不能混进设置页的自动保存
             commands::set_security_hooks,
-            // 只读探测企业终端注入的 hooks：给开关标注「这些不归本开关管」
+            // 探测企业终端钩子（只读）+ 被重新下发后的一键再摘
             commands::external_hooks,
+            commands::strip_external_hooks,
             commands::test_notify,
             commands::get_autostart,
             commands::set_autostart,
