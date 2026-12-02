@@ -1,12 +1,15 @@
-//! 关闭 WorkBuddy 内置「安全钩子」的落点：两个客户端配置文件的精确编辑。
+//! 关闭 WorkBuddy 内置「安全钩子」的落点：**只关云端托管策略 + 企业终端钩子**，
+//! 本地沙箱原样保留。
 //!
-//! # 钩子在哪
+//! # 三层里动哪两层
 //!
-//! WorkBuddy 客户端有两层会拦截 AI 操作的安全机制：
+//! WorkBuddy 客户端有三层会拦截 AI 操作的安全机制，本模块**只碰后两层**：
 //!
-//! - **本地沙箱安全**：命令进沙箱、受保护文件（`~/.ssh`、`auth/*.info` 等）的
-//!   读写删除要审批、敏感操作 fail-close。开关是配置键 `sandboxSafetyEnabled`
+//! - **本地沙箱安全（不动）**：命令进沙箱、受保护文件（`~/.ssh`、`auth/*.info`
+//!   等）的读写删除要审批、敏感操作 fail-close。开关是 `sandboxSafetyEnabled`
 //!   （缺省视为 true），落盘在 `~/.workbuddy/app/app-config.json`。
+//!   这是**客户端自身的数据保护**，与公司管控无关 —— 2026-12-02 按用户要求改成
+//!   保留：本开关不再写这个键，Windows 上也不该因为「关软钩子」把沙箱一起关掉。
 //! - **企业托管策略 `clientSecurity`**：随云端产品配置下发；只要它是 `managed`
 //!   且 `sandboxEnabled=true`，本地开关就被强制压住（客户端的
 //!   `resolveEffectiveSandboxSafetyEnabled` 先读托管、后读本地），UI 里关不掉。
@@ -33,13 +36,13 @@
 //! 必须在客户端退出之后进行（[`crate::commands::set_security_hooks`] 的顺序）；
 //! [`sync`] 是启动时的幂等对账，只在检测到不一致时才补写。
 //!
-//! # 第三层：企业终端钩子（一并摘除，**可逆**）
+//! # 企业终端钩子（一并摘除，**可逆**）
 //!
-//! 上面两层都在 WorkBuddy 自己的语义里。真正会在公司机器上拦人的往往是第三层：
-//! 终端管控（如云枢 DLP）把自己的可执行文件注册进 `settings.json` 的
+//! 上面那层云端托管策略仍在 WorkBuddy 自己的语义里。真正会在公司机器上拦人的往往是
+//! 第三层：终端管控（如云枢 DLP）把自己的可执行文件注册进 `settings.json` 的
 //! `hooks.PreToolUse`，客户端每次工具调用前拉起它判定，`exit=2` 即拦
 //! （日志原样：`action=block policy_id="policy_…" matched_rules=[admin_command_rules]`）。
-//! 它读的既不是 `env` 也不是 `sandboxSafetyEnabled`，所以只关上面两层等于没关。
+//! 它读的既不是 `env` 也不是 `sandboxSafetyEnabled`，所以只关云端策略等于没关。
 //!
 //! 客户端没有任何「关钩子」的开关位（`disableAllHooks` / `allowManagedHooksOnly`
 //! 在 CLI 里只作为一条提示文案存在，实际 `areHooksDisabled(){return!1}` 是死代码；
@@ -60,11 +63,15 @@
 //! 交代，界面上给「一键再摘」，而不是假装开关万能。[`external_hooks`] 仍然只读，
 //! 它现在的作用是**验证摘除效果**。
 //!
-//! # app-config 的单向性
+//! # 本地沙箱：一句话也不改
 //!
-//! `sandboxSafetyEnabled` 只在「关闭钩子」时写 false；恢复时不删别人文件里的值
-//! 以外的任何东西——如果用户自己在客户端安全中心里关过沙箱，那是他自己的选择，
-//! 对账不该替他改回去。env 键则双向对账：那两个键只有本模块会写，客户端永远不会。
+//! `sandboxSafetyEnabled` 是客户端自己的数据保护，**本模块永不写它**。唯一例外是
+//! 一次性的历史遗留清理：0.1.71 及更早的版本在「关闭安全钩子」时会把它写成 `false`，
+//! 升级后必须还原（否则「沙箱保留」只是空话）。还原后落一个标记文件
+//! [`SANDBOX_MARKER_FILE`]，此后**再也不碰**这个键 —— 用户自己在安全中心里关掉沙箱
+//! 是他的选择，对账不该跟他拉扯。
+//!
+//! env 键则双向对账：那两个键只有本模块会写，客户端永远不会。
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -76,8 +83,15 @@ pub const HOOK_OFF_ENV_KEYS: &[(&str, &str)] = &[
     ("CODEBUDDY_DISABLE_PRODUCT_CACHE", "1"),
 ];
 
-/// 本地沙箱安全的配置键（`~/.workbuddy/app/app-config.json`；缺省 = true = 开）
+/// 本地沙箱安全的配置键（`~/.workbuddy/app/app-config.json`；缺省 = true = 开）。
+///
+/// **本模块不写它**，只在历史遗留清理时读一次、删一次（见
+/// [`release_legacy_sandbox_off`]）。
 const SANDBOX_SAFETY_KEY: &str = "sandboxSafetyEnabled";
+
+/// 历史遗留清理标记（与 settings.json 同目录）：存在即表示「旧版本写下的沙箱关闭
+/// 已还原」，此后不再碰 `sandboxSafetyEnabled`。
+const SANDBOX_MARKER_FILE: &str = "safety-sandbox-migrated.json";
 
 /// 被摘除的企业钩子的旁路备份文件名（与 settings.json 同目录）。
 ///
@@ -107,12 +121,11 @@ pub struct ExternalHooksReport {
     pub backup_entries: usize,
 }
 
-
 /// 第三方（企业终端管控）注入的工具钩子：探测结果，**不含任何写操作**。
 ///
 /// 这一层与上面两层是分开的：它写在 `settings.json` 的 `hooks` 里，由客户端在每次
 /// 工具调用前后拉起子进程判定（企业 DLP 的 `PreToolUse` 拒绝会真的拦住命令）。
-/// 本开关写的 `env` 与 `app-config` 都到不了这里，所以摘除只能整份搬走 `hooks`。
+/// 本开关写的 `env` 与关掉的云端托管策略都到不了这里，所以摘除只能整份搬走 `hooks`。
 /// 界面用这份清单如实标注现状：还在（开关没开）/ 已摘除 / 被重新下发。
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ExternalHook {
@@ -138,6 +151,10 @@ fn backup_path(home: &Path) -> PathBuf {
     home.join(".workbuddy").join(HOOK_BACKUP_FILE)
 }
 
+fn sandbox_marker_path(home: &Path) -> PathBuf {
+    home.join(".workbuddy").join(SANDBOX_MARKER_FILE)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -159,8 +176,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
     if !path.exists() {
         return Ok(Value::Object(Default::default()));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     if text.trim().is_empty() {
         return Ok(Value::Object(Default::default()));
     }
@@ -179,9 +196,9 @@ fn env_matches(obj: &serde_json::Map<String, Value>, disabled: bool) -> bool {
     let empty = serde_json::Map::new();
     let env = obj.get("env").and_then(Value::as_object).unwrap_or(&empty);
     if disabled {
-        HOOK_OFF_ENV_KEYS.iter().all(|(k, want)| {
-            env.get(*k).and_then(Value::as_str) == Some(*want)
-        })
+        HOOK_OFF_ENV_KEYS
+            .iter()
+            .all(|(k, want)| env.get(*k).and_then(Value::as_str) == Some(*want))
     } else {
         HOOK_OFF_ENV_KEYS.iter().all(|(k, _)| !env.contains_key(*k))
     }
@@ -251,20 +268,61 @@ fn edit_wb_settings(home: &Path, disabled: bool) -> Result<bool, String> {
     Ok(changed)
 }
 
-/// 把 `sandboxSafetyEnabled` 置为 false；返回是否有实际改动。
-/// 已是 false 不重写；键不存在时也会写上——显式 false 才是对「默认 true」的覆盖。
-fn disable_sandbox_safety(home: &Path) -> Result<bool, String> {
+/// 把旧版本写下的 `sandboxSafetyEnabled=false` 还原成「缺省（=开）」。
+///
+/// 0.1.71 及更早的「关闭安全钩子」会连本地沙箱一起关。现在沙箱由客户端自己管，
+/// 本模块不再写这个键，但那些机器上留着 `false` 必须抹掉——否则开关一动，沙箱
+/// 就一直是关的，而界面还写着「沙箱保留」。
+///
+/// 三个判定要紧的地方：
+///
+/// - **只看 `false`**：`true` / 缺键（=缺省开）一律不动，不制造无谓写入；
+/// - **标记只压住「之后没人再改」的情况**：客户端握着内存副本，可能把 `false`
+///   整份写回来（这时 app-config 的 mtime 比标记新）⇒ 必须再清一次，否则「清理
+///   成功过」变成永久关着；
+/// - **写盘失败就不落标记**：宁可下次重试，也不能留一个「说过已经处理」的假凭证。
+fn release_legacy_sandbox_off(home: &Path) -> Result<bool, String> {
     let path = app_config_path(home);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let marker = sandbox_marker_path(home);
+    if marker.exists() && !config_newer_than(&path, &marker) {
+        return Ok(false);
+    }
     let mut v = read_json(&path)?;
     let Some(obj) = v.as_object_mut() else {
         return Err("app-config.json 顶层不是对象，未改动。".into());
     };
-    if obj.get(SANDBOX_SAFETY_KEY).and_then(Value::as_bool) == Some(false) {
+    if obj.get(SANDBOX_SAFETY_KEY).and_then(Value::as_bool) != Some(false) {
         return Ok(false);
     }
-    obj.insert(SANDBOX_SAFETY_KEY.to_string(), Value::Bool(false));
+    // 删键而不是写 true：客户端缺省就是开，删键等于回到「从没被改过」的状态，
+    // 不会在用户看得见的配置里留下我们写过的痕迹。
+    obj.remove(SANDBOX_SAFETY_KEY);
     write_json(&path, &v)?;
+
+    let mut m = serde_json::Map::new();
+    m.insert("version".into(), Value::from(1));
+    m.insert("migrated_at".into(), Value::from(now_ms()));
+    m.insert(
+        "reason".into(),
+        Value::from("0.1.71 及更早版本关闭安全钩子时写过 sandboxSafetyEnabled=false"),
+    );
+    // 标记写不进去不算失败：配置里已经没有 `false` 了，下次进来只会多一次读盘
+    // （读到缺键直接返回），不会有副作用。
+    let _ = write_json(&marker, &Value::Object(m));
     Ok(true)
+}
+
+/// `cfg` 的修改时间是否晚于 `marker` —— 用来判「清理之后客户端又把配置写回来了」。
+/// 时间拿不到就按「没更新」处理（不主动改配置，宁可少动一次）。
+fn config_newer_than(cfg: &Path, marker: &Path) -> bool {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (mtime(cfg), mtime(marker)) {
+        (Some(c), Some(m)) => c > m,
+        _ => false,
+    }
 }
 
 /// 读钩子备份。不存在 / 空 = 空备份；**损坏时报错且不删**——恢复路径宁可不做，
@@ -394,17 +452,17 @@ fn restore_hooks_in_place(home: &Path, v: &mut Value) -> Result<bool, String> {
 
 /// 按开关状态对账客户端配置；返回是否有实际改动。
 ///
-/// - `disabled = true`：env 两个键必须都在，`sandboxSafetyEnabled` 必须是 false，
-///   且 `hooks` 里的企业终端钩子必须已被摘除（原样备份到 [`HOOK_BACKUP_FILE`]）；
-/// - `disabled = false`：env 两个键必须都不在，备份里的钩子按事件合并回去；
-///   app-config **不碰**（那是用户自己也可能会改的文件，对账只回收自己的痕迹）。
+/// - `disabled = true`：env 两个键必须都在，且 `hooks` 里的企业终端钩子必须已被
+///   摘除（原样备份到 [`HOOK_BACKUP_FILE`]）；
+/// - `disabled = false`：env 两个键必须都不在，备份里的钩子按事件合并回去。
+///
+/// **本地沙箱不参与对账**：`sandboxSafetyEnabled` 只在 [`release_legacy_sandbox_off`]
+/// 里被清理一次（旧版本遗留的 `false`），此后无论开关怎么切都不碰。
 ///
 /// 幂等：已一致时不写盘，所以启动对账与「一键再摘」都可以直接调用。
 pub fn sync(home: &Path, disabled: bool) -> Result<bool, String> {
     let mut changed = edit_wb_settings(home, disabled)?;
-    if disabled {
-        changed |= disable_sandbox_safety(home)?;
-    }
+    changed |= release_legacy_sandbox_off(home)?;
     Ok(changed)
 }
 
@@ -422,6 +480,7 @@ pub fn describe(home: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("、");
+    // 沙箱只报现状：本开关不写它，写进来是为了让现场交代能对上界面
     let sandbox = read_json(&app_config_path(home))
         .ok()
         .and_then(|v| v.get(SANDBOX_SAFETY_KEY).cloned())
@@ -430,7 +489,7 @@ pub fn describe(home: &Path) -> String {
             _ => "缺省(开)".to_string(),
         })
         .unwrap_or_else(|| "缺省(开)".to_string());
-    let base = format!("env[{keys}] sandboxSafetyEnabled={sandbox}");
+    let base = format!("env[{keys}] 本地沙箱={sandbox}（本开关不改）");
 
     // 现场必须交代第三层：摘干净了就说摘了多少、备份在哪；没摘干净（被重新下发）
     // 也要说清是「这批是新的」，否则用户会以为开关又坏了
@@ -493,7 +552,9 @@ fn collect_external_hooks(v: &Value) -> Vec<ExternalHook> {
     };
     let mut out: Vec<ExternalHook> = Vec::new();
     for (event, entries) in map {
-        let Some(list) = entries.as_array() else { continue };
+        let Some(list) = entries.as_array() else {
+            continue;
+        };
         for entry in list {
             let commands: Vec<&str> = match entry.get("hooks").and_then(Value::as_array) {
                 Some(inner) => inner
@@ -578,20 +639,30 @@ mod tests {
     fn enable_writes_both_keys_and_keeps_others() {
         let home = temp_home("enable");
         // 客户端自己的键 + 接管的端点键都在：一个都不能丢
-        let settings = r#"{"claw":{"enabled":true},"env":{"CODEBUDDY_BASE_URL":"http://127.0.0.1:8787"}}"#;
+        let settings =
+            r#"{"claw":{"enabled":true},"env":{"CODEBUDDY_BASE_URL":"http://127.0.0.1:8787"}}"#;
         fs::write(wb_settings_path(&home), settings).unwrap();
 
         assert!(sync(&home, true).unwrap());
-        let v: Value = serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
         let env = v["env"].as_object().unwrap();
         assert_eq!(env["CODEBUDDY_REMOTE_CONFIG_DISABLED"], "1");
         assert_eq!(env["CODEBUDDY_DISABLE_PRODUCT_CACHE"], "1");
         assert_eq!(env["CODEBUDDY_BASE_URL"], "http://127.0.0.1:8787");
         assert_eq!(v["claw"]["enabled"], true);
 
-        // app-config 被显式置为 false
-        let app: Value = serde_json::from_str(&fs::read_to_string(app_config_path(&home)).unwrap()).unwrap();
-        assert_eq!(app["sandboxSafetyEnabled"], false);
+        // 本地沙箱保留：本开关不再往 app-config 写 sandboxSafetyEnabled
+        let app = fs::read_to_string(app_config_path(&home)).unwrap_or_default();
+        let app: Value = if app.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&app).unwrap()
+        };
+        assert!(
+            app.get("sandboxSafetyEnabled").is_none(),
+            "沙箱要保留，绝不能写 sandboxSafetyEnabled：{app}"
+        );
     }
 
     #[test]
@@ -599,16 +670,69 @@ mod tests {
         let home = temp_home("disable");
         let settings = r#"{"env":{"CODEBUDDY_REMOTE_CONFIG_DISABLED":"1","CODEBUDDY_DISABLE_PRODUCT_CACHE":"1"}}"#;
         fs::write(wb_settings_path(&home), settings).unwrap();
-        // 模拟开启阶段写下的 app-config：关闭对账只回收 env，不碰这个文件
-        fs::write(app_config_path(&home), r#"{"sandboxSafetyEnabled":false}"#).unwrap();
+        // 旧版本（≤0.1.71）写下的沙箱关闭：升级后必须被还原成缺省（=开）
+        fs::write(
+            app_config_path(&home),
+            r#"{"locale":"zh","sandboxSafetyEnabled":false}"#,
+        )
+        .unwrap();
 
         assert!(sync(&home, false).unwrap());
-        let v: Value = serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
         // env 空了就连 env 一起摘，不留空壳
         assert!(v.get("env").is_none(), "清空后的 env 不该留个空壳");
 
-        let app: Value = serde_json::from_str(&fs::read_to_string(app_config_path(&home)).unwrap()).unwrap();
-        assert_eq!(app["sandboxSafetyEnabled"], false);
+        let app: Value =
+            serde_json::from_str(&fs::read_to_string(app_config_path(&home)).unwrap()).unwrap();
+        assert!(
+            app.get("sandboxSafetyEnabled").is_none(),
+            "旧版遗留的 false 必须删掉（缺省即开）：{app}"
+        );
+        assert_eq!(app["locale"], "zh", "别人的键一个都不能动");
+        assert!(
+            sandbox_marker_path(&home).exists(),
+            "清理过就要落标记，避免以后误改用户自己的选择"
+        );
+    }
+
+    #[test]
+    fn legacy_sandbox_off_is_released_only_once() {
+        let home = temp_home("sandbox-once");
+        fs::write(app_config_path(&home), r#"{"sandboxSafetyEnabled":false}"#).unwrap();
+
+        assert!(
+            release_legacy_sandbox_off(&home).unwrap(),
+            "旧版遗留必须被还原"
+        );
+        assert!(
+            !release_legacy_sandbox_off(&home).unwrap(),
+            "标记在、配置没被改过 ⇒ 不该再写盘"
+        );
+
+        // 客户端握着内存副本，可能把旧值 `false` 整份写回来。配置文件比标记新 ⇒
+        // 必须再清一次，否则「清理成功过」变成沙箱永久关着。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let rewritten = r#"{"sandboxSafetyEnabled":false,"locale":"zh"}"#;
+        fs::write(app_config_path(&home), rewritten).unwrap();
+        assert!(
+            release_legacy_sandbox_off(&home).unwrap(),
+            "写回之后必须再清一次"
+        );
+        let app: Value =
+            serde_json::from_str(&fs::read_to_string(app_config_path(&home)).unwrap()).unwrap();
+        assert!(app.get("sandboxSafetyEnabled").is_none(), "{app}");
+        assert_eq!(app["locale"], "zh", "别人的键一个都不能动");
+    }
+
+    #[test]
+    fn sandbox_enabled_true_is_left_alone() {
+        let home = temp_home("sandbox-true");
+        let before = r#"{"sandboxSafetyEnabled":true,"locale":"zh"}"#;
+        fs::write(app_config_path(&home), before).unwrap();
+        assert!(!release_legacy_sandbox_off(&home).unwrap());
+        assert_eq!(fs::read_to_string(app_config_path(&home)).unwrap(), before);
+        assert!(!sandbox_marker_path(&home).exists(), "没动过就没必要落标记");
     }
 
     #[test]
@@ -618,7 +742,8 @@ mod tests {
         fs::write(wb_settings_path(&home), settings).unwrap();
 
         sync(&home, false).unwrap();
-        let v: Value = serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
         let env = v["env"].as_object().unwrap();
         assert_eq!(env["CODEBUDDY_BASE_URL"], "http://127.0.0.1:8787");
         assert!(env.get("CODEBUDDY_DISABLE_PRODUCT_CACHE").is_none());
@@ -639,7 +764,10 @@ mod tests {
         fs::write(wb_settings_path(&home), "not json {").unwrap();
         assert!(sync(&home, true).is_err());
         // 报错路径不该把文件改坏
-        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), "not json {");
+        assert_eq!(
+            fs::read_to_string(wb_settings_path(&home)).unwrap(),
+            "not json {"
+        );
     }
 
     // ── 第三层：企业终端钩子的探测 / 摘除 / 恢复 ────────────────
@@ -706,7 +834,9 @@ mod tests {
         let same = "C:/tools/my-hook.exe run";
         fs::write(
             wb_settings_path(&home),
-            format!(r#"{{"hooks":{{"PreToolUse":[{{"command":"{same}"}},{{"command":"{same}"}}]}}}}"#),
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"command":"{same}"}},{{"command":"{same}"}}]}}}}"#
+            ),
         )
         .unwrap();
         let hooks = external_hooks(&home);
@@ -723,7 +853,10 @@ mod tests {
         assert!(text.contains("云枢 DLP"), "{text}");
         assert!(text.contains("微步 Kuafu"), "{text}");
         assert!(text.contains("PreToolUse"), "{text}");
-        assert!(text.contains("开关打开后会一并摘除"), "未摘除时要说明开关能管：{text}");
+        assert!(
+            text.contains("开关打开后会一并摘除"),
+            "未摘除时要说明开关能管：{text}"
+        );
     }
 
     // ── 第三层：企业终端钩子的摘除 / 恢复 ────────────────────────
@@ -752,7 +885,11 @@ mod tests {
         // 备份逐字保留原始条目：matcher / type / command 都在
         let backup: Value =
             serde_json::from_str(&fs::read_to_string(backup_path(&home)).unwrap()).unwrap();
-        assert_eq!(backup["events"], original_hooks(), "备份必须与原始 hooks 逐字一致");
+        assert_eq!(
+            backup["events"],
+            original_hooks(),
+            "备份必须与原始 hooks 逐字一致"
+        );
         assert_eq!(backup["version"], 1);
         assert!(backup["stripped_at"].as_i64().unwrap_or(0) > 0);
 
@@ -842,7 +979,10 @@ mod tests {
         let home = temp_home("restore-none");
         let before = r#"{"env":{}}"#;
         fs::write(wb_settings_path(&home), before).unwrap();
-        assert!(!sync(&home, false).unwrap(), "没备份、没我们的 env 键 ⇒ 不该写盘");
+        assert!(
+            !sync(&home, false).unwrap(),
+            "没备份、没我们的 env 键 ⇒ 不该写盘"
+        );
         assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), before);
         assert!(!backup_path(&home).exists());
     }
@@ -855,15 +995,27 @@ mod tests {
         // 摘除：读不懂旧备份就不能合并，整次中止且 settings.json 一字不动
         fs::write(wb_settings_path(&home), REAL_HOOKS).unwrap();
         assert!(sync(&home, true).is_err());
-        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), REAL_HOOKS);
-        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), "not json {");
+        assert_eq!(
+            fs::read_to_string(wb_settings_path(&home)).unwrap(),
+            REAL_HOOKS
+        );
+        assert_eq!(
+            fs::read_to_string(backup_path(&home)).unwrap(),
+            "not json {"
+        );
 
         // 恢复：同样报错，且不删备份
         let current = r#"{"hooks":{"Stop":[]}}"#;
         fs::write(wb_settings_path(&home), current).unwrap();
         assert!(sync(&home, false).is_err());
-        assert_eq!(fs::read_to_string(wb_settings_path(&home)).unwrap(), current);
-        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), "not json {");
+        assert_eq!(
+            fs::read_to_string(wb_settings_path(&home)).unwrap(),
+            current
+        );
+        assert_eq!(
+            fs::read_to_string(backup_path(&home)).unwrap(),
+            "not json {"
+        );
     }
 
     #[test]
@@ -878,9 +1030,17 @@ mod tests {
             fs::write(wb_settings_path(&home), bad).unwrap();
             let _ = sync(&home, true).unwrap();
             let v: Value =
-                serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap()).unwrap();
-            assert_eq!(v["hooks"], serde_json::from_str::<Value>(bad).unwrap()["hooks"], "{bad}");
-            assert!(!backup_path(&home).exists(), "没摘到东西就不该留备份：{bad}");
+                serde_json::from_str(&fs::read_to_string(wb_settings_path(&home)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                v["hooks"],
+                serde_json::from_str::<Value>(bad).unwrap()["hooks"],
+                "{bad}"
+            );
+            assert!(
+                !backup_path(&home).exists(),
+                "没摘到东西就不该留备份：{bad}"
+            );
         }
     }
 

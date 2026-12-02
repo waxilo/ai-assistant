@@ -319,8 +319,8 @@ export function TakeoverPage({
 
   /**
    * 切换「关闭安全钩子」。开启必须过确认框：它退掉正在运行的 WorkBuddy、
-   * 改掉安全中心的安全语义、并把公司终端管控注入的钩子原样备份后摘掉，再重开。
-   * 弹窗里要把「数据安全自负」与「审计上报会中断」都说清。
+   * 掐掉云端托管策略、并把公司终端管控注入的钩子原样备份后摘掉，再重开。
+   * 弹窗里要把「本地沙箱保留」「审计上报会中断」都说清。
    * 关闭是恢复默认（钩子按备份合并回去），不弹确认（但同样会重启客户端）。
    */
   const toggleHooks = async (next: boolean) => {
@@ -335,8 +335,10 @@ export function TakeoverPage({
       const ok = await askConfirm({
         title: "关闭 WorkBuddy 安全钩子",
         body:
-          "将退出并重启 WorkBuddy：此后 AI 读写删除受保护文件不再需要审批，" +
-          "服务端托管的安全策略也一并失效。数据安全自负。" +
+          "将退出并重启 WorkBuddy：云端托管的安全策略失效，" +
+          "公司终端管控注入的 hooks 会被原样备份后摘除。" +
+          "\n\n本地沙箱与审批**保留**：AI 读写删除受保护文件、跑危险命令仍按客户端规则审批。" +
+          "数据安全自负。" +
           scope,
         okText: "关闭并重启 WorkBuddy",
         danger: true,
@@ -359,8 +361,8 @@ export function TakeoverPage({
         kind: "ok",
         text: next
           ? left > 0
-            ? `安全钩子已关闭；企业钩子已被重新下发 ${left} 个，可点「再摘」`
-            : "安全钩子已关闭（含企业钩子），WorkBuddy 已重启生效"
+            ? `已关闭云端托管策略（本地沙箱保留）；企业钩子被重新下发 ${left} 个，可点「再摘」`
+            : "已关闭云端托管策略并摘除企业钩子（本地沙箱保留），WorkBuddy 已重启生效"
           : "安全钩子已恢复默认，企业钩子已按备份放回",
       });
     } catch (e) {
@@ -626,9 +628,8 @@ export function TakeoverPage({
             <span
               className="field-label"
               title={
-                "关闭后 WorkBuddy 自身的沙箱审批与企业托管策略不再拦截 AI 操作，" +
-                "公司终端管控注入的 hooks 也会原样备份后摘除；" +
-                "切换会退出并重启 WorkBuddy"
+                "关闭后云端托管的安全策略失效，公司终端管控注入的 hooks 也会原样备份后摘除；" +
+                "本地沙箱审批保留不动。切换会退出并重启 WorkBuddy"
               }
             >
               安全钩子

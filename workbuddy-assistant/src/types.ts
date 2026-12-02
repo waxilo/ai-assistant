@@ -113,14 +113,15 @@ export interface Settings {
    */
   auto_update_time: string;
   /**
-   * 关闭 WorkBuddy 内置的安全钩子（沙箱审批 / 敏感保护 / 企业托管策略 / 企业终端钩子）。
+   * 关闭 WorkBuddy 的云端托管策略与企业终端钩子。
    *
-   * 开启时写三处客户端配置：`~/.workbuddy/settings.json` 的 env 塞进
+   * 开启时写两处客户端配置：`~/.workbuddy/settings.json` 的 env 塞进
    * `CODEBUDDY_REMOTE_CONFIG_DISABLED=1` + `CODEBUDDY_DISABLE_PRODUCT_CACHE=1`
-   * （让云端下发的 clientSecurity 托管策略到不了 daemon），把
-   * `~/.workbuddy/app/app-config.json` 的 `sandboxSafetyEnabled` 置为 false，并把
+   * （让云端下发的 clientSecurity 托管策略到不了 daemon），并把
    * `settings.json` 的 `hooks`（企业 DLP 注入的条目）原样备份到
    * `~/.workbuddy/safety-hooks-backup.json` 后摘除。
+   * **本地沙箱（`sandboxSafetyEnabled`）保留不动**——那是客户端自己的数据保护，
+   * 与公司管控无关（只会清理 0.1.71 及更早版本遗留的 false）。
    * **默认关闭**；切换走独立命令 `set_security_hooks`（要退出并重启 WorkBuddy），
    * 不进设置页的自动保存链路。
    */

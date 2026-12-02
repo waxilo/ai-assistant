@@ -1395,9 +1395,10 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, Str
 /// credit_ledger.json 被盖回是同一类竞争）；而新 env 只有重启后的 daemon / CLI host
 /// 才能拿到——退出 + 改 + 重开正好一次做完，不存在「改了但没生效」的中间态。
 ///
-/// 关闭动作覆盖三层（见 [`crate::safetyhooks`]）：env 两个键、app-config 的
-/// `sandboxSafetyEnabled`，以及 `settings.json` 里的企业终端钩子（原样备份后摘除，
-/// 恢复开关时按事件合并回去）。
+/// 关闭动作覆盖两层（见 [`crate::safetyhooks`]）：env 两个键（掐掉云端托管策略），
+/// 以及 `settings.json` 里的企业终端钩子（原样备份后摘除，恢复开关时按事件合并回去）。
+/// **本地沙箱 `sandboxSafetyEnabled` 保留不动**：那是客户端自己的数据保护，与公司管控
+/// 无关；只清理 0.1.71 及更早版本遗留下来的 `false`。
 ///
 /// 失败回滚：客户端配置改了而设置落盘失败时，把客户端配置退回原状态再重开；
 /// 不然界面开关与磁盘上 settings.json 各说各话，下次保存谁覆盖谁都不对。
@@ -1485,7 +1486,7 @@ pub fn strip_external_hooks(
     if was_running {
         quit_workbuddy_and_wait()?;
     }
-    // sync(true) 是幂等的：env / 沙箱早已就位时只会补做「摘钩子」这一步
+    // sync(true) 是幂等的：env 早已就位、沙箱保留不动时，只会补做「摘钩子」这一步
     if let Err(e) = crate::safetyhooks::sync(&home, true) {
         if was_running {
             let _ = open_workbuddy();

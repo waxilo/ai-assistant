@@ -134,9 +134,10 @@ export const applySettings = (settings: Settings) =>
 /**
  * 切换「关闭 WorkBuddy 安全钩子」。
  *
- * 顺序是退出 WorkBuddy → 改客户端配置（settings.json 的 env 与企业钩子、app-config
- * 的 sandboxSafetyEnabled）→ 落盘 → 重开客户端。必须在客户端退出后改：它握着
- * settings.json 的内存副本会整份写回，运行中改等于白写。
+ * 顺序是退出 WorkBuddy → 改客户端配置（settings.json 的 env 与企业钩子）→ 落盘 →
+ * 重开客户端。**本地沙箱不动**（`sandboxSafetyEnabled` 不写，只清理旧版遗留的
+ * false）。必须在客户端退出后改：它握着 settings.json 的内存副本会整份写回，
+ * 运行中改等于白写。
  */
 export const setSecurityHooks = (disabled: boolean) =>
   invoke<Settings>("set_security_hooks", { disabled });
