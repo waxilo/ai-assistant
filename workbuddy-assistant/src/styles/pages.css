@@ -636,7 +636,8 @@ input.port-input:disabled {
 }
 
 /* 安全钩子作用域徽标：这句必须「看着像状态、不像按钮」——
-   它只陈述「企业终端钩子还在/已摘掉」，动作由旁边的「再摘」按钮承担。 */
+   它只陈述「企业终端钩子还在/已摘掉/将自动摘除」，动作由调度器的
+   自动守护承担（摘除立即生效，无需重启客户端），界面上没有任何按钮。 */
 .hook-chip {
   display: inline-flex;
   align-items: center;
@@ -661,26 +662,6 @@ input.port-input:disabled {
   border-color: var(--ok-line);
   background: var(--ok-soft-2);
   color: var(--ok-d);
-}
-/* 「再摘」：文字型小动作，和徽标同一行、不抢视觉 */
-.hook-retry {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--primary-d);
-  font: inherit;
-  font-size: var(--fs-micro);
-  font-weight: 600;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.hook-retry:hover {
-  color: var(--primary);
-}
-.hook-retry:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 
 /* ── 参与扣费弹窗：账号行 + 积分摘要 ─────────────────────── */

@@ -135,9 +135,10 @@ export const applySettings = (settings: Settings) =>
  * 切换「关闭 WorkBuddy 安全钩子」。
  *
  * 顺序是退出 WorkBuddy → 改客户端配置（settings.json 的 env 与企业钩子）→ 落盘 →
- * 重开客户端。**本地沙箱不动**（`sandboxSafetyEnabled` 不写，只清理旧版遗留的
- * false）。必须在客户端退出后改：它握着 settings.json 的内存副本会整份写回，
- * 运行中改等于白写。
+ * 重开客户端——退出重开是为了让 **env 两个键**生效（daemon 按 process.env 判定，
+ * 进程环境在 spawn 时定死；钩子条目本身现读配置、不需要重启，但开关切换一次把
+ * 两件事一起做完）。**本地沙箱不动**（`sandboxSafetyEnabled` 不写，只清理旧版的
+ * false）。
  */
 export const setSecurityHooks = (disabled: boolean) =>
   invoke<Settings>("set_security_hooks", { disabled });
@@ -145,18 +146,11 @@ export const setSecurityHooks = (disabled: boolean) =>
 /**
  * 探测客户端配置里第三方（企业终端管控）注入的工具钩子，以及备份条数。
  *
- * 开关打开后这里应当为空；**非空就说明被重新下发了**（界面给一键再摘）。
+ * 开关打开后这里应当为空；**非空就说明被重新下发了**（助手自动摘除，
+ * CLI 现读配置、摘除立即生效，无需手动操作）。
  */
 export const externalHooks = () =>
   invoke<ExternalHooksReport>("external_hooks");
-
-/**
- * 一键再摘：企业管控在客户端重启 / 策略刷新后重新下发钩子时，再摘一次。
- *
- * 仅在「关闭安全钩子」开关已打开时可用；同样会退出并重启 WorkBuddy。
- */
-export const stripExternalHooks = () =>
-  invoke<ExternalHooksReport>("strip_external_hooks");
 
 /** 发一条测试通知，返回推送服务的原始响应 */
 export const testNotify = (webhook: string) =>

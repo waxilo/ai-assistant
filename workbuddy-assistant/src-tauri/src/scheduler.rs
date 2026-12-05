@@ -49,6 +49,10 @@ use tauri::{AppHandle, Emitter};
 
 /// 轮询间隔：30s 足够（补跑窗口有 30 分钟余量），开销可忽略
 const TICK: Duration = Duration::from_secs(30);
+
+/// 企业钩子自动摘除的探测间隔：重新下发的钩子最多挂 5 分钟就会被摘
+/// （摘除立即生效——CLI 每次工具派发现读配置，无需客户端重启）。
+const HOOKS_WATCH_MS: i64 = 5 * 60 * 1000;
 /// 补跑窗口：错过设定时刻后仍愿意补签的时长
 const CATCH_UP_MINUTES: i64 = 30;
 /// 自动续签的扫描间隔：token 有效期 60 天，12 小时一跳足够从容
@@ -199,8 +203,14 @@ fn in_window(target: &DayTarget, base: &str, window_minutes: u32) -> bool {
 
 /// 距上次自动续签扫描是否已满一个间隔（从未扫过 → 立刻扫）。
 fn refresh_scan_due(last_scan_ms: Option<i64>, now_ms: i64) -> bool {
-    match last_scan_ms {
-        Some(last) => now_ms - last >= REFRESH_SCAN_MS,
+    interval_due(last_scan_ms, now_ms, REFRESH_SCAN_MS)
+}
+
+/// 通用「距上次已满 interval 才放行」（从未跑过 → 立刻跑）。
+/// 续签扫描（12h）与企业钩子探测（5min）共用同一套节流语义。
+fn interval_due(last_ms: Option<i64>, now_ms: i64, interval_ms: i64) -> bool {
+    match last_ms {
+        Some(last) => now_ms - last >= interval_ms,
         None => true,
     }
 }
@@ -244,8 +254,12 @@ pub fn spawn(app: AppHandle) {
             // 落进当前小时（用户一打开就能看到今天的最新数字，而不是等下一个整点）。
             let settings = accounts::load_settings(&dir);
             maybe_seal_briefing(&app, &dir, &settings, true);
+            // 企业钩子自动摘除：开关开着才动手（见 commands::auto_strip_hooks_if_idle）
+            commands::auto_strip_hooks_if_idle(&app, &dir);
         }
 
+        // 启动块里刚查过企业钩子，把下一轮从「现在」起算，避免首跳重复查
+        let mut hooks_check_ms = Some(chrono::Utc::now().timestamp_millis());
         loop {
             std::thread::sleep(TICK);
 
@@ -261,6 +275,15 @@ pub fn spawn(app: AppHandle) {
             // 积分简报同理：有自己的开关，不受「定时签到」影响。
             // 必须放在下面那个 continue 之前 —— 否则用户一关定时签到，简报也顺带没了
             maybe_seal_briefing(&app, &dir, &settings, false);
+
+            // 企业钩子自动摘除：独立开关，5 分钟查一次（探测只是读一次 settings.json）。
+            // 同样在 continue 之前——「定时签到」关着也不能停。
+            // 启动块里已经查过一次，所以这里从「现在」起算下一轮
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if interval_due(hooks_check_ms, now_ms, HOOKS_WATCH_MS) {
+                hooks_check_ms = Some(now_ms);
+                commands::auto_strip_hooks_if_idle(&app, &dir);
+            }
 
             // 静默更新：同样是独立开关 + 独立时刻，也在 continue 之前。
             // 执行时会把调度线程**阻塞**几十秒（下载 + 安装）—— 凌晨那个点上的

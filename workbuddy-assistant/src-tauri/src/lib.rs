@@ -137,9 +137,8 @@ pub fn run() {
             commands::apply_settings,
             // 安全钩子切换：退出客户端 → 改配置 → 重开，不能混进设置页的自动保存
             commands::set_security_hooks,
-            // 探测企业终端钩子（只读）+ 被重新下发后的一键再摘
+            // 探测企业终端钩子（只读）；摘除由调度器的自动守护负责
             commands::external_hooks,
-            commands::strip_external_hooks,
             commands::test_notify,
             commands::get_autostart,
             commands::set_autostart,

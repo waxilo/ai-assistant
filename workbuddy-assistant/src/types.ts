@@ -133,7 +133,8 @@ export interface Settings {
  *
  * 「安全钩子」开关打开时会把这些条目从 `settings.json` 里**摘掉**（先原样备份到
  * `~/.workbuddy/safety-hooks-backup.json`，关闭开关时按事件合并回去）。所以这里的
- * 清单在开关打开后应当为空；**非空就说明被重新下发了**——界面据此提示并提供一键再摘。
+ * 清单在开关打开后应当为空；**非空就说明被重新下发了**——助手自动摘除
+ * （CLI 每次工具调用前现读配置，摘除立即生效，无需重启客户端）。
  */
 export interface ExternalHook {
   /** 事件名：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` */
@@ -151,7 +152,7 @@ export interface ExternalHook {
  *
  * 三个量合起来才能说清状态：
  * - `hooks` 空 + `backup_entries > 0` ⇒ 已摘除（备份可还原）
- * - `hooks` 非空 + `backup_entries > 0` ⇒ 摘过，但被重新下发了（可一键再摘）
+ * - `hooks` 非空 + `backup_entries > 0` ⇒ 摘过，但被重新下发了（自动摘除，立即生效）
  * - `hooks` 非空 + `backup_entries === 0` ⇒ 从未摘除
  */
 export interface ExternalHooksReport {

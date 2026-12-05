@@ -1467,48 +1467,102 @@ pub fn external_hooks() -> crate::safetyhooks::ExternalHooksReport {
         })
 }
 
-/// 「一键再摘」：企业管控在客户端重启 / 策略刷新后把钩子重新下发时，再摘一次。
+/// 「关闭安全钩子」开着时的自动摘除守护：调度器启动时 + 每 5 分钟调一次。
 ///
-/// 只在开关已处于「关闭」状态时可用——否则等于绕过 [`set_security_hooks`] 的顺序
-/// 约定（先退出客户端、改完再重开）。顺序与它一致：退出客户端 → 摘除并写备份 →
-/// 重开客户端 → 重新探测，把「这次有没有再被下发」如实带回界面。
-#[tauri::command]
-pub fn strip_external_hooks(
-    app: AppHandle,
-) -> Result<crate::safetyhooks::ExternalHooksReport, String> {
-    let dir = data_dir(&app);
-    let home = dirs::home_dir().ok_or_else(|| "无法定位家目录".to_string())?;
-    if !accounts::load_settings(&dir).security_hooks_disabled {
-        return Err("「关闭安全钩子」开关未打开，先打开开关再摘除企业钩子。".into());
-    }
-
-    let was_running = process_matches(WORKBUDDY_MAIN_PATTERN);
-    if was_running {
-        quit_workbuddy_and_wait()?;
-    }
-    // sync(true) 是幂等的：env 早已就位、沙箱保留不动时，只会补做「摘钩子」这一步
-    if let Err(e) = crate::safetyhooks::sync(&home, true) {
-        if was_running {
-            let _ = open_workbuddy();
+/// 企业管控在客户端重启 / 策略刷新后会把钩子重新下发（2026-12-05 按用户要求，
+/// 不再让用户手动点「再摘」，这里自动接手）。**摘除不需要退出客户端**：
+/// CLI 每次工具派发都 `settingsManager.get("hooks")` 现读配置（settings 缓存
+/// TTL 只有 60 秒），客户端对 settings.json 的写入是读-改-写合并式、不会把
+/// 删除盖回——运行中摘掉，一分钟内就不再拦人。
+///
+/// 开关关着时本函数绝不碰钩子——用户没要求就不动别人的配置。
+pub fn auto_strip_hooks_if_idle(app: &AppHandle, dir: &Path) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let settings = accounts::load_settings(dir);
+    let hooks = crate::safetyhooks::external_hooks(&home);
+    match hooks_watch_action(settings.security_hooks_disabled, !hooks.is_empty()) {
+        HookWatchAction::Strip => {
+            let fp = hooks_fingerprint(&hooks);
+            match crate::safetyhooks::sync(&home, true) {
+                Ok(_) => {
+                    // 摘成功后重置「已提醒」指纹：下次再下发要重新记日志
+                    *HOOKS_WARNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    crate::logs::push(
+                        dir,
+                        crate::logs::CAT_SYSTEM,
+                        "系统",
+                        true,
+                        format!(
+                            "检测到企业终端钩子被重新下发，已自动摘除（{}）；摘除立即生效，无需重启客户端",
+                            crate::safetyhooks::describe(&home)
+                        ),
+                    );
+                }
+                Err(e) => warn_hooks_once(
+                    dir,
+                    &fp,
+                    &format!("自动摘除企业钩子失败：{e}"),
+                ),
+            }
         }
-        return Err(e);
+        // 开关关着 / 没探到钩子：什么都不做，也不清「已提醒」指纹（多态无害）
+        _ => {}
     }
-    if was_running {
-        open_workbuddy()?;
+}
+
+/// 同一批钩子只提醒一次：指纹（命令行拼接）与上次相同就不再写动态，
+/// 换了批次（重新下发的内容变了）或上一轮已摘除（指纹被清掉）才再记。
+static HOOKS_WARNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn warn_hooks_once(dir: &Path, fp: &str, text: &str) {
+    let mut slot = HOOKS_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_deref() == Some(fp) {
+        return;
     }
-    let report = crate::safetyhooks::external_hooks_report(&home);
-    crate::logs::push(
-        &dir,
-        crate::logs::CAT_SYSTEM,
-        "系统",
-        true,
-        format!(
-            "已再次摘除企业终端钩子（{}）；客户端{}，重启后生效",
-            crate::safetyhooks::describe(&home),
-            if was_running { "已重启" } else { "当前未运行" }
-        ),
-    );
-    Ok(report)
+    *slot = Some(fp.to_string());
+    drop(slot);
+    if let Some(home) = dirs::home_dir() {
+        crate::logs::push(
+            dir,
+            crate::logs::CAT_SYSTEM,
+            "系统",
+            true,
+            format!("{text}（{}）", crate::safetyhooks::describe(&home)),
+        );
+    }
+}
+
+/// 钩子批次的指纹：事件 + 命令行拼接。只用于「这批提醒过没有」，不参与任何判断。
+fn hooks_fingerprint(hooks: &[crate::safetyhooks::ExternalHook]) -> String {
+    let mut parts: Vec<String> = hooks
+        .iter()
+        .map(|h| format!("{}|{}", h.event, h.command))
+        .collect();
+    parts.sort();
+    parts.join("\n")
+}
+
+/// 守护动作的判定（纯函数，供单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookWatchAction {
+    /// 开关关着：绝不碰钩子
+    SkipSwitchOff,
+    /// 没探到钩子：无事可做
+    SkipClean,
+    /// 探到钩子：摘（摘除立即生效，无需客户端退出）
+    Strip,
+}
+
+fn hooks_watch_action(switch_off: bool, hooks_present: bool) -> HookWatchAction {
+    if !switch_off {
+        return HookWatchAction::SkipSwitchOff;
+    }
+    if !hooks_present {
+        return HookWatchAction::SkipClean;
+    }
+    HookWatchAction::Strip
 }
 
 /// 发送一条测试通知，直接返回推送服务的原始响应（便于用户自查配置）
@@ -1825,6 +1879,47 @@ mod tests {
         assert!(!re.is_match(
             "/Applications/WorkBuddy.app/Contents/MacOS/Electron --type=renderer"
         ));
+    }
+
+    /// 企业钩子守护的判定矩阵：三个分支互斥且完备。
+    /// 「运行中也可摘」是 2026-12-05 实测/取证后定的：CLI 每次工具派发现读
+    /// `settingsManager.get("hooks")`（缓存 TTL 60 秒），客户端写 settings.json
+    /// 是读-改-写合并式，运行中删除既立即生效也不会被盖回。
+    #[test]
+    fn hooks_watch_action_matrix() {
+        use HookWatchAction::*;
+        // 开关关着：无论有没有钩子，一律不碰
+        assert_eq!(hooks_watch_action(false, false), SkipSwitchOff);
+        assert_eq!(hooks_watch_action(false, true), SkipSwitchOff);
+        // 开关开着、没探到钩子：无事可做（不写盘、不记日志）
+        assert_eq!(hooks_watch_action(true, false), SkipClean);
+        // 开关开着、探到钩子：直接摘（不管客户端在不在运行）
+        assert_eq!(hooks_watch_action(true, true), Strip);
+    }
+
+    /// 指纹：同一批钩子（顺序无关）指纹相同，内容一变就不同——
+    /// 「同一批只提醒一次」靠它，不能把重新下发的新条目也吞掉。
+    #[test]
+    fn hooks_fingerprint_ignores_order_not_content() {
+        let mk = |event: &str, cmd: &str| crate::safetyhooks::ExternalHook {
+            event: event.into(),
+            vendor: "v".into(),
+            command: cmd.into(),
+            blocking: event == "PreToolUse",
+        };
+        let a = vec![mk("PreToolUse", "C:/a.exe p"), mk("PostToolUse", "C:/b.exe q")];
+        let b = vec![mk("PostToolUse", "C:/b.exe q"), mk("PreToolUse", "C:/a.exe p")];
+        assert_eq!(hooks_fingerprint(&a), hooks_fingerprint(&b), "顺序无关");
+        assert_ne!(
+            hooks_fingerprint(&a),
+            hooks_fingerprint(&[mk("PreToolUse", "C:/a.exe p")]),
+            "少一条就换个指纹"
+        );
+        assert_ne!(
+            hooks_fingerprint(&a),
+            hooks_fingerprint(&[mk("PreToolUse", "C:/a2.exe p"), mk("PostToolUse", "C:/b.exe q")]),
+            "命令一变就换个指纹"
+        );
     }
 
     /// 回归：这次「只留 WorkBuddy」的改动，对**非 CodeBuddy 账号**必须是恒等变换。

@@ -31,10 +31,17 @@
 //!
 //! # 与客户端写回的竞争
 //!
-//! 客户端握着 settings.json 的内存副本，运行中可能整份写回，外部写入会被盖掉
-//! （与本助手进程外的 credit_ledger.json 被盖回是同一类竞争）。所以这里的编辑
-//! 必须在客户端退出之后进行（[`crate::commands::set_security_hooks`] 的顺序）；
-//! [`sync`] 是启动时的幂等对账，只在检测到不一致时才补写。
+//! 客户端对 settings.json 的写入是 `settings_store.update(e => ({...e, [键]: 值}))`
+//! 的**读-改-写合并式**（先读当前文件、只改自己的键、再落盘），没有「握着启动时
+//! 的内存副本整份盖回」的写回者——所以外部删除的键不会被客户端盖回来。
+//! 这一点是 2026-12-05 从客户端 5.12.3 的 asar 取证确认的；同瞬间的并发写仍是
+//! 竞争窗口（极小），自动守护每 5 分钟重查一次即可兜底。
+//!
+//! 但 `env` 键本身只对**新进程**生效（daemon / CLI host 的进程环境在 spawn 时
+//! 定死），所以 [`crate::commands::set_security_hooks`] 开关切换仍然走
+//! 「退出客户端 → 改 → 重开」；而**钩子条目不需要**——CLI 每次事件都
+//! `settingsManager.get("hooks")` 现读配置（缓存 TTL 只有 60 秒），运行中摘掉
+//! 一分钟内就不再拦人。[`sync`] 是启动时的幂等对账，只在检测到不一致时才补写。
 //!
 //! # 企业终端钩子（一并摘除，**可逆**）
 //!
@@ -60,7 +67,8 @@
 //! 代价必须写在明处：企业钩子同时承担审计上报（云枢日志 `tool_call_audit=true`、
 //! `audit_state=published`），摘掉期间这些上报不存在；且终端管控大概率会在客户端
 //! 下次启动或策略刷新时重新下发。所以 [`describe`] 把「已被重新下发」如实写进现场
-//! 交代，界面上给「一键再摘」，而不是假装开关万能。[`external_hooks`] 仍然只读，
+//! 交代，守护（[`crate::commands::auto_strip_hooks_if_idle`]）检测到后自动再摘
+//! （摘除立即生效，CLI 60 秒内现读到新配置），而不是假装开关万能。[`external_hooks`] 仍然只读，
 //! 它现在的作用是**验证摘除效果**。
 //!
 //! # 本地沙箱：一句话也不改
@@ -459,7 +467,7 @@ fn restore_hooks_in_place(home: &Path, v: &mut Value) -> Result<bool, String> {
 /// **本地沙箱不参与对账**：`sandboxSafetyEnabled` 只在 [`release_legacy_sandbox_off`]
 /// 里被清理一次（旧版本遗留的 `false`），此后无论开关怎么切都不碰。
 ///
-/// 幂等：已一致时不写盘，所以启动对账与「一键再摘」都可以直接调用。
+/// 幂等：已一致时不写盘，所以启动对账与自动摘除守护都可以直接调用。
 pub fn sync(home: &Path, disabled: bool) -> Result<bool, String> {
     let mut changed = edit_wb_settings(home, disabled)?;
     changed |= release_legacy_sandbox_off(home)?;
@@ -514,7 +522,7 @@ pub fn describe(home: &Path) -> String {
         "均不在 PreToolUse，只做审计".to_string()
     };
     let tail = if backed > 0 {
-        format!("；此前已摘除 {backed} 条，这批是重新下发的，可一键再摘")
+        format!("；此前已摘除 {backed} 条，这批是重新下发的，助手将自动摘除（立即生效，无需重启客户端）")
     } else {
         "；开关打开后会一并摘除".to_string()
     };

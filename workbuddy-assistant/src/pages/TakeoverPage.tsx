@@ -14,7 +14,6 @@ import {
   saveSettings,
   setSecurityHooks,
   externalHooks,
-  stripExternalHooks,
   stealthStatus,
   freeModels,
 } from "../api";
@@ -181,7 +180,7 @@ export function TakeoverPage({
     if (hookState === "reinjected") {
       return (
         `此前摘除过 ${hookBackup} 条，这些是客户端重启/策略刷新后重新下发的：\n` +
-        `${list}\n点「再摘」可以再摘一次（同样会重启 WorkBuddy）`
+        `${list}\n助手每 5 分钟自动检查一次，摘除立即生效（无需重启 WorkBuddy），无需手动操作`
       );
     }
     return (
@@ -361,43 +360,13 @@ export function TakeoverPage({
         kind: "ok",
         text: next
           ? left > 0
-            ? `已关闭云端托管策略（本地沙箱保留）；企业钩子被重新下发 ${left} 个，可点「再摘」`
+            ? `已关闭云端托管策略（本地沙箱保留）；企业钩子被重新下发 ${left} 个，将自动摘除（立即生效，无需重启）`
             : "已关闭云端托管策略并摘除企业钩子（本地沙箱保留），WorkBuddy 已重启生效"
           : "安全钩子已恢复默认，企业钩子已按备份放回",
       });
     } catch (e) {
       setHooksOff(!next);
       onToast({ kind: "err", text: "操作失败：" + String(e) });
-    } finally {
-      setHooksBusy(false);
-    }
-  };
-
-  /** 一键再摘：企业管控把钩子重新下发后，按同一套顺序再摘一次 */
-  const doStripExternal = async () => {
-    const ok = await askConfirm({
-      title: "再次摘除企业终端钩子",
-      body:
-        `将退出并重启 WorkBuddy，把重新下发的 ${extHooks.length} 条企业钩子再摘一次` +
-        "（原样并入备份，关闭开关时一起放回）。摘除期间这些钩子的审计上报不会有。",
-      okText: "再摘并重启 WorkBuddy",
-      danger: true,
-    });
-    if (!ok) return;
-    setHooksBusy(true);
-    try {
-      const report = await stripExternalHooks();
-      setExtHooks(report.hooks);
-      setHookBackup(report.backup_entries);
-      onToast({
-        kind: "ok",
-        text:
-          report.hooks.length === 0
-            ? `企业钩子已全部摘除（备份 ${report.backup_entries} 条）`
-            : `仍有 ${report.hooks.length} 个没摘掉，看下 settings.json 权限`,
-      });
-    } catch (e) {
-      onToast({ kind: "err", text: "再摘失败：" + String(e) });
     } finally {
       setHooksBusy(false);
     }
@@ -651,20 +620,10 @@ export function TakeoverPage({
               </span>
             )}
             {hookState === "reinjected" && (
-              <>
-                <span className="hook-chip" title={extTip}>
-                  <IconAlertTriangle size={12} />
-                  企业钩子被重新下发 {extHooks.length} 个
-                </span>
-                <button
-                  className="hook-retry"
-                  disabled={hooksBusy}
-                  title="再摘一次（会退出并重启 WorkBuddy）"
-                  onClick={() => void doStripExternal()}
-                >
-                  再摘
-                </button>
-              </>
+              <span className="hook-chip" title={extTip}>
+                <IconAlertTriangle size={12} />
+                企业钩子被重新下发 {extHooks.length} 个，将自动摘除
+              </span>
             )}
             {hookState === "present" && (
               <span className="hook-chip" title={extTip}>
