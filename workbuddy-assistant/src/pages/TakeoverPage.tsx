@@ -180,7 +180,7 @@ export function TakeoverPage({
     if (hookState === "reinjected") {
       return (
         `此前摘除过 ${hookBackup} 条，这些是客户端重启/策略刷新后重新下发的：\n` +
-        `${list}\n助手每 5 分钟自动检查一次，摘除立即生效（无需重启 WorkBuddy），无需手动操作`
+        `${list}\n助手每 30 秒自动检查一次，摘除立即生效（无需重启 WorkBuddy），无需手动操作`
       );
     }
     return (

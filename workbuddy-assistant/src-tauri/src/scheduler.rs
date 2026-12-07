@@ -49,10 +49,6 @@ use tauri::{AppHandle, Emitter};
 
 /// 轮询间隔：30s 足够（补跑窗口有 30 分钟余量），开销可忽略
 const TICK: Duration = Duration::from_secs(30);
-
-/// 企业钩子自动摘除的探测间隔：重新下发的钩子最多挂 5 分钟就会被摘
-/// （摘除立即生效——CLI 每次工具派发现读配置，无需客户端重启）。
-const HOOKS_WATCH_MS: i64 = 5 * 60 * 1000;
 /// 补跑窗口：错过设定时刻后仍愿意补签的时长
 const CATCH_UP_MINUTES: i64 = 30;
 /// 自动续签的扫描间隔：token 有效期 60 天，12 小时一跳足够从容
@@ -258,8 +254,6 @@ pub fn spawn(app: AppHandle) {
             commands::auto_strip_hooks_if_idle(&app, &dir);
         }
 
-        // 启动块里刚查过企业钩子，把下一轮从「现在」起算，避免首跳重复查
-        let mut hooks_check_ms = Some(chrono::Utc::now().timestamp_millis());
         loop {
             std::thread::sleep(TICK);
 
@@ -276,14 +270,10 @@ pub fn spawn(app: AppHandle) {
             // 必须放在下面那个 continue 之前 —— 否则用户一关定时签到，简报也顺带没了
             maybe_seal_briefing(&app, &dir, &settings, false);
 
-            // 企业钩子自动摘除：独立开关，5 分钟查一次（探测只是读一次 settings.json）。
-            // 同样在 continue 之前——「定时签到」关着也不能停。
-            // 启动块里已经查过一次，所以这里从「现在」起算下一轮
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            if interval_due(hooks_check_ms, now_ms, HOOKS_WATCH_MS) {
-                hooks_check_ms = Some(now_ms);
-                commands::auto_strip_hooks_if_idle(&app, &dir);
-            }
+            // 企业钩子自动摘除：独立开关，每一跳都查（探测只是读一次 settings.json，
+            // 节流到 5 分钟被嫌太慢、2026-12-07 改为跟主循环同频——30 秒内摘掉）。
+            // 同样在 continue 之前——「定时签到」关着也不能停
+            commands::auto_strip_hooks_if_idle(&app, &dir);
 
             // 静默更新：同样是独立开关 + 独立时刻，也在 continue 之前。
             // 执行时会把调度线程**阻塞**几十秒（下载 + 安装）—— 凌晨那个点上的
