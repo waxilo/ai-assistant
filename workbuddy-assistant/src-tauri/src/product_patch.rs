@@ -44,11 +44,13 @@
 //! 写的全量配置）；spill/snapshots 是会话级局部覆写、`update-endpoint.json` 是
 //! 故障转移端点源，拿它们当镜像源会把 20000 优先级的配置换成残缺内容，一律排除。
 
+use notify::Watcher;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// 三类目录里的 product 配置统一叫这个前缀（与本地缓存实测一致）
@@ -250,6 +252,131 @@ impl Patcher {
         }
         changed
     }
+
+    /// 单文件立即接管（watcher 用）：patch + 备份 + 基线同步，与 [`Self::run`]
+    /// 共用判定与备份语义。返回值与 [`patch_file`] 相同（Some(Some(prev)) = 实际
+    /// 改写，prev 为改写前 endpoint）；None 还包括「不该 watch 的路径 / 半份文件」。
+    pub fn patch_path(&mut self, path: &Path, url: &str, data_dir: &Path) -> Option<Option<String>> {
+        if !should_watch(path) {
+            return None;
+        }
+        match patch_file(path, url) {
+            Ok(Some(Some(prev))) => {
+                let mut backup = load_backup(data_dir);
+                let key = norm_key(path);
+                let orig = original_for(&prev, backup.entries.get(&key));
+                backup.entries.insert(key, orig);
+                save_backup(data_dir, &backup).ok()?;
+                // 基线取 patch 后的 mtime/size，心跳才不会对同一文件重复解析
+                if let Ok(m) = fs::metadata(path) {
+                    self.seen.insert(
+                        path.to_path_buf(),
+                        (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
+                    );
+                }
+                Some(Some(prev))
+            }
+            Ok(Some(None)) => {
+                // 已是目标值：接住孤儿备份（上轮崩溃残留），并进基线防心跳重复解析
+                let mut backup = load_backup(data_dir);
+                let key = norm_key(path);
+                if !backup.entries.contains_key(&key) {
+                    backup.entries.insert(key, None);
+                    save_backup(data_dir, &backup).ok();
+                }
+                if let Ok(m) = fs::metadata(path) {
+                    self.seen.insert(
+                        path.to_path_buf(),
+                        (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
+                    );
+                }
+                Some(None)
+            }
+            Ok(None) => None,
+            Err(_) => None, // 半份文件（正在被写）：留给下一事件或心跳兜底
+        }
+    }
+}
+
+/// watcher 的路径过滤：只接 scan 面上的文件（三类目录的 acc-product-config-v3-*.json
+/// 与 cache 根的 update-endpoint.json）。桌面端一次写盘会连发多个事件，全靠这里过滤。
+pub fn should_watch(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    let is_target = name == "update-endpoint.json"
+        || (name.starts_with(PRODUCT_PREFIX) && name.ends_with(".json"));
+    if !is_target {
+        return false;
+    }
+    let Some(parent) = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")) else {
+        return false;
+    };
+    parent.ends_with("/.workbuddy/cache")
+        || parent.ends_with("/.workbuddy/cache/conversation-product-spill")
+        || parent.ends_with("/.workbuddy/product-snapshots")
+}
+
+/// watcher 守护线程：官方 config.fetch 一写盘就毫秒级再接管，不再和「CLI 启动即读」
+/// 赛跑（5 秒心跳必输，桌面端还会自己给 CLI 设 ACC_PRODUCT_CONFIG_PATH 指向它刚
+/// 刷的文件 —— 用户级 env 压不过它，见 17:20:32 的 CLI 诊断日志）。
+///
+/// 接管关闭时事件直接跳过（不读配置不写盘）；端口切换按每事件的 settings 现取。
+/// 心跳 enforce 保留作漏网兜底（半份文件、watcher 建立前落盘的文件）。
+pub fn spawn_watcher(home: &Path, data_dir: &Path, patcher: Arc<Mutex<Patcher>>) {
+    let home = home.to_path_buf();
+    let data_dir = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = match notify::recommended_watcher(tx) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("[product_patch] watcher 建立失败（心跳兜底仍在）：{e}");
+                return;
+            }
+        };
+        let cache = home.join(".workbuddy").join("cache");
+        let spill = cache.join("conversation-product-spill");
+        let snapshots = home.join(".workbuddy").join("product-snapshots");
+        let watch_res = watcher.watch(&cache, notify::RecursiveMode::Recursive).map(|_| {
+            let _ = watcher.watch(&snapshots, notify::RecursiveMode::NonRecursive);
+        });
+        if let Err(e) = watch_res {
+            eprintln!(
+                "[product_patch] 目录监听失败（cache={:?} spill={:?} 存在性见上，心跳兜底仍在）：{e}",
+                cache.exists(),
+                spill.exists(),
+            );
+            return;
+        }
+        for res in rx {
+            let Ok(event) = res else { continue };
+            for path in event.paths {
+                if !should_watch(&path) {
+                    continue;
+                }
+                let settings = crate::accounts::load_settings(&data_dir);
+                if !settings.proxy_enabled {
+                    continue;
+                }
+                let url = crate::stealth::url_for_port(settings.proxy_port);
+                let outcome = patcher
+                    .lock()
+                    .expect("patcher 锁中毒")
+                    .patch_path(&path, &url, &data_dir);
+                if let Some(Some(_)) = outcome {
+                    crate::stealth::journal_append(
+                        &data_dir,
+                        "patch",
+                        &format!(
+                            "官方 product 配置刷回，已即时接管（{}）",
+                            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        ),
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// 还原（卸载/清扫时调用）：备份里每个文件，只有当前 endpoint **仍是我们写的
@@ -836,5 +963,99 @@ mod tests {
             summarize_paths(&[mkp("a.json"), mkp("b.json"), mkp("c.json"), mkp("d.json")]),
             "a.json、b.json、c.json 等 4 个"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // watcher（事件驱动毫秒级接管）
+    // -------------------------------------------------------------------------
+
+    /// 场景五：should_watch 只放行 scan 面上的文件 —— 三类目录的
+    /// acc-product-config-v3-*.json 与 cache 根的 update-endpoint.json；
+    /// 无关文件、错误位置、非 json 一律拒绝。
+    #[test]
+    fn should_watch_filters_to_scan_surface() {
+        let home = PathBuf::from("C:/h");
+        let ok = [
+            home.join(".workbuddy/cache/acc-product-config-v3-a.json"),
+            home.join(".workbuddy/cache/conversation-product-spill/acc-product-config-v3-b.json"),
+            home.join(".workbuddy/product-snapshots/acc-product-config-v3-c.json"),
+            home.join(".workbuddy/cache/update-endpoint.json"),
+        ];
+        for p in &ok {
+            assert!(should_watch(p), "应放行：{p:?}");
+        }
+        let no = [
+            home.join(".workbuddy/cache/other.json"),
+            home.join(".workbuddy/cache/acc-product-config-v2-x.json"),
+            home.join(".workbuddy/cache/acc-product-config-v3-x.txt"),
+            home.join(".workbuddy/cache/update-endpoint.json.bak"),
+            home.join(".workbuddy/elsewhere/acc-product-config-v3-x.json"),
+            home.join("acc-product-config-v3-root.json"),
+        ];
+        for p in &no {
+            assert!(!should_watch(p), "应拒绝：{p:?}");
+        }
+        // Windows 反斜杠路径同样要认（read_dir/notify 给的是反斜杠）
+        assert!(should_watch(Path::new("C:\\h\\.workbuddy\\cache\\acc-product-config-v3-a.json")));
+    }
+
+    /// 场景五补充：patch_path 单文件接管 = 文件改写 + 备份进原值 + 基线进 seen
+    /// （基线取 patch 后的 mtime，紧跟的一次 enforce 不重复解析、不重复改写）。
+    #[test]
+    fn patch_path_patches_backups_and_baselines() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-hot.json");
+        mk(&p, Some(OFFICIAL));
+
+        let mut patcher = Patcher::new();
+        let out = patcher.patch_path(&p, URL_8787, &data);
+        assert_eq!(out, Some(Some(OFFICIAL.to_string())), "应实际改写并返回原值");
+        assert_eq!(read_endpoint(&p).as_deref(), Some(URL_8787));
+        let backup = load_backup(&data);
+        assert_eq!(
+            backup.entries.get(&norm_key(&p)),
+            Some(&Some(OFFICIAL.to_string())),
+            "原值要进备份"
+        );
+
+        // 已是目标值：不再改写（Some(None)），孤儿备份补记
+        let out2 = patcher.patch_path(&p, URL_8787, &data);
+        assert_eq!(out2, Some(None), "已是目标值不应重复改写");
+
+        // 基线已同步：紧跟的 enforce 对这个文件零改写
+        assert_eq!(patcher.enforce(&home, URL_8787, &data).len(), 0);
+
+        // 无关路径直接拒绝
+        assert_eq!(patcher.patch_path(&home.join(".workbuddy/cache/other.json"), URL_8787, &data), None);
+        assert_eq!(read_endpoint(&p).as_deref(), Some(URL_8787), "拒绝的路径不能误伤别的文件");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景五补充：watcher 接管过 + 官方又刷回 → 心跳兜底仍按 mtime 变化接住
+    /// （两套通道共用同一份基线与备份，不互相打架）。
+    #[test]
+    fn watcher_and_heartbeat_share_baseline_and_backup() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-hot.json");
+        mk(&p, Some(OFFICIAL));
+
+        let mut patcher = Patcher::new();
+        assert_eq!(patcher.patch_path(&p, URL_8787, &data), Some(Some(OFFICIAL.to_string())));
+
+        // 官方刷回新地址（模拟桌面端 config.fetch）
+        mk(&p, Some("https://www.workbuddy.cn/again"));
+        let changed = patcher.enforce(&home, URL_8787, &data);
+        assert_eq!(changed.len(), 1, "watcher 失手时心跳兜底要接住");
+        assert_eq!(read_endpoint(&p).as_deref(), Some(URL_8787));
+
+        let backup = load_backup(&data);
+        assert_eq!(
+            backup.entries.get(&norm_key(&p)),
+            Some(&Some("https://www.workbuddy.cn/again".to_string())),
+            "备份原值要跟进到最新官方值"
+        );
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
     }
 }

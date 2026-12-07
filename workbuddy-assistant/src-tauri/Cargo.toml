@@ -1,6 +1,6 @@
 [package]
 name = "workbuddy-assistant"
-version = "0.1.76"
+version = "0.1.77"
 description = "WorkBuddy 多账号签到桌面助手"
 authors = ["waxilo"]
 edition = "2021"
@@ -42,6 +42,7 @@ thiserror = "1"
 # 「从本机凭证导入」必须能解开它，否则读到的只是 `$wbEncrypted` 壳子（详见 atrest.rs）。
 aes-gcm = "0.10"
 sha2 = "0.10"
+notify = "8.2.0"
 
 [profile.release]
 panic = "abort"

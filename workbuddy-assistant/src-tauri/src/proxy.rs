@@ -445,12 +445,14 @@ pub fn spawn(app: tauri::AppHandle) {
         let mut installed_port: Option<u16> = None;
         let mut disabled_cleaned = false;
         // product 配置层纠偏器：官方 config.fetch 会把带 endpoint 的 product 配置
-        // 刷回官方地址（该字段压过 env 覆盖，是对话绕过接管的根因），心跳时增量再接管
-        let mut patcher = crate::product_patch::Patcher::new();
+        // 刷回官方地址（该字段压过 env 覆盖，是对话绕过接管的根因）。桌面端还会
+        // 自己给 CLI 设 ACC_PRODUCT_CONFIG_PATH 指向它刚刷的文件，用户级 env 压不过
+        // ⇒ watcher 毫秒级事件接管是主通道，心跳 enforce 只做漏网兜底
+        let patcher = std::sync::Arc::new(std::sync::Mutex::new(crate::product_patch::Patcher::new()));
         // 镜像同步器：CLI 的 EnvProductProvider（优先级 20000）读 ACC_PRODUCT_CONFIG_PATH
-        // 指向的镜像文件，压过官方 spill（19999）—— 5 秒心跳赢不了「官方刷回 → CLI
-        // 启动即读」的竞速，env 重定向让 CLI 根本不读官方那层
+        // 指向的镜像文件 —— 桌面端自己设 env 时它被压掉，桌面端不设时它就是主通道
         let mut mirror = crate::product_patch::MirrorSyncer::new();
+        let mut watcher_spawned = false;
         loop {
             let Ok(dir) = commands::try_data_dir(&app) else {
                 std::thread::sleep(Duration::from_secs(2));
@@ -488,7 +490,10 @@ pub fn spawn(app: tauri::AppHandle) {
                     }
                     // product 配置层全量接管（含换端口重绑后的重新覆盖）
                     let url = stealth::url_for_port(port);
-                    let changed = patcher.install(&home, &url, &dir);
+                    let changed = patcher
+                        .lock()
+                        .expect("patcher 锁中毒")
+                        .install(&home, &url, &dir);
                     if !changed.is_empty() {
                         stealth::journal_append(
                             &dir,
@@ -499,6 +504,11 @@ pub fn spawn(app: tauri::AppHandle) {
                                 crate::product_patch::summarize_paths(&changed),
                             ),
                         );
+                    }
+                    // watcher 只起一次（守护线程按每事件的 settings 现取端口，自动跟随重绑）
+                    if !watcher_spawned {
+                        watcher_spawned = true;
+                        crate::product_patch::spawn_watcher(&home, &dir, std::sync::Arc::clone(&patcher));
                     }
                     // 镜像就位后装用户级 env（优先级 20000，压过官方 spill）；镜像源
                     // 不存在时不装 —— env 指向空文件是自找的读取失败
@@ -534,15 +544,18 @@ pub fn spawn(app: tauri::AppHandle) {
                         }
                         if last_beat.elapsed() >= stealth::HEARTBEAT_INTERVAL {
                             stealth::heartbeat(&dir, port);
-                            // 官方刷回 / 新 spill 文件 → 增量再接管
+                            // 漏网兜底：watcher 已即时接管大部分场景，这里只收半份文件等余量
                             let url = stealth::url_for_port(port);
-                            let changed = patcher.enforce(&home, &url, &dir);
+                            let changed = patcher
+                                .lock()
+                                .expect("patcher 锁中毒")
+                                .enforce(&home, &url, &dir);
                             if !changed.is_empty() {
                                 stealth::journal_append(
                                     &dir,
                                     "patch",
                                     &format!(
-                                        "官方 product 配置刷回，已重新接管 {} 个文件的 endpoint（{}）",
+                                        "官方 product 配置刷回，心跳兜底接管 {} 个文件（{}）",
                                         changed.len(),
                                         crate::product_patch::summarize_paths(&changed),
                                     ),
