@@ -59,11 +59,77 @@ const PRODUCT_PREFIX: &str = "acc-product-config-v3-";
 /// 备份文件名（落在本应用数据目录）
 const BACKUP_FILE: &str = "product-endpoints.json";
 
-/// path → 被接管前的 endpoint 原值。None = 接管时已是回环地址（上一轮接管的
-/// 残留），还原时删掉该键。
+/// path → 接管前快照。旧版本只记 `endpoint`（值是字符串或 `null`），新版本把被钉过
+/// 的其它入口一起记下来 —— 卸载时必须逐字还原，否则 `officialEndpoints` 会永久停在
+/// 反代地址上（客户端再也回不到官方源）。
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Backup {
-    pub entries: BTreeMap<String, Option<String>>,
+    pub entries: BTreeMap<String, BackupEntry>,
+}
+
+/// 单个文件被接管前的快照。字段语义：
+/// - `None`：这一轮没接管该字段（还原时不碰）；
+/// - `Some(Value::Null)`：接管了，但原本没有这个键（还原时删键）。
+#[derive(Serialize, Default, Clone, Debug, PartialEq)]
+pub struct BackupEntry {
+    /// 顶层 `endpoint` 原值；`None` = 接管时已是回环残留（还原时删键）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// `officialEndpoints` 原值
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_endpoints: Option<Value>,
+    /// `stagingEndpoint` 原值
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_endpoint: Option<Value>,
+    /// `productFeatures` 里被我们改过的键的原值
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineBackup>,
+    /// `models[]` 里被我们补过 `url` 的模型 id（还原时把这些 id 的 `url` 删掉）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_urls: Vec<String>,
+}
+
+/// 对话引擎开关的原值。键不在 `keys` 里 = 接管前没有这个键（还原时删掉）。
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct EngineBackup {
+    /// 键 → 原值；键原本不存在就不出现在这里
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub keys: serde_json::Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for BackupEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// 旧格式：`null` 或 "https://..." 直接就是 endpoint 原值
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Legacy(Option<String>),
+            Full(Full),
+        }
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(default)]
+            endpoint: Option<String>,
+            #[serde(default)]
+            official_endpoints: Option<Value>,
+            #[serde(default)]
+            staging_endpoint: Option<Value>,
+            #[serde(default)]
+            engine: Option<EngineBackup>,
+            #[serde(default)]
+            model_urls: Vec<String>,
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Legacy(endpoint) => BackupEntry { endpoint, ..Default::default() },
+            Raw::Full(f) => BackupEntry {
+                endpoint: f.endpoint,
+                official_endpoints: f.official_endpoints,
+                staging_endpoint: f.staging_endpoint,
+                engine: f.engine,
+                model_urls: f.model_urls,
+            },
+        })
+    }
 }
 
 pub fn backup_path(data_dir: &Path) -> PathBuf {
@@ -131,41 +197,230 @@ fn norm_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 对单个文件做一轮判定：
-/// - `Ok(None)`：与接管无关（无 endpoint 键 / 非对象 / 非法 JSON）；
-/// - `Ok(Some(None))`：endpoint 已是目标值，无需改写；
-/// - `Ok(Some(Some(prev)))`：已改写为 `url`，`prev` 是改写前的值。
-fn patch_file(path: &Path, url: &str) -> Result<Option<Option<String>>, String> {
+/// 对单个文件做一轮判定与改写。`known` 是备份里已有的快照（原值优先，绝不被本轮
+/// 读到的「已被我们改过的值」覆盖）。
+///
+/// 一次要把五层入口全钉住，否则对话链路总有旁路可走（实测 5.12.3 就从
+/// `officialEndpoints` 里挑地址直连；前四层全钉之后仍直连，是因为 harness 的
+/// `models[].url` 优先级更高）。钉不动的字段一律**不钉**：当前值已是回环
+/// 地址又没备份记录，说明原值不可知，钉下去就再也还原不了。
+enum PatchOutcome {
+    /// 与接管无关（无 endpoint 键 / 非对象 / 非法 JSON）
+    Skip,
+    /// 已是最新，无需写盘；`entry` 是从当前文件推得的快照（接住孤儿用）
+    Already(BackupEntry),
+    /// 已写盘，`entry` 是接管**前**的快照
+    Applied(BackupEntry),
+}
+
+fn patch_file(path: &Path, url: &str, known: Option<&BackupEntry>) -> Result<PatchOutcome, String> {
     let Ok(text) = fs::read_to_string(path) else {
-        return Ok(None);
+        return Ok(PatchOutcome::Skip);
     };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
-        return Ok(None);
+        return Ok(PatchOutcome::Skip);
     };
     let Some(obj) = v.as_object_mut() else {
-        return Ok(None);
+        return Ok(PatchOutcome::Skip);
     };
     let Some(cur) = obj.get("endpoint").and_then(Value::as_str) else {
         // 没有 endpoint 键 ⇒ overridesEndpoint 本来就不成立，env 覆盖仍然有效
-        return Ok(None);
+        return Ok(PatchOutcome::Skip);
     };
-    if cur == url {
-        return Ok(Some(None));
+    let cur = cur.to_string();
+
+    // ---- 接管前快照 ----
+    // 规则统一为「官方现状优先，回环残留不作数」：官方 config.fetch 把文件刷成新
+    // 地址后，卸载要还原到最新官方值；而读到回环地址只可能是我们自己的残留，此时
+    // 沿用已有记录（没有就记 None = 原值不可知）。
+    let mut entry = known.cloned().unwrap_or_default();
+    if !is_loopback(&cur) {
+        entry.endpoint = Some(cur.clone());
     }
-    let prev = cur.to_string();
+
+    // ---- 每个字段独立判定：已是目标就跳过，原值不可知就放弃 ----
+    let mut plan_official = false;
+    if let Some(cur_official) = obj.get("officialEndpoints") {
+        if !pinned_single(cur_official, url) {
+            if !value_is_loopback_only(cur_official) {
+                entry.official_endpoints = Some(cur_official.clone());
+            }
+            plan_official = entry.official_endpoints.is_some();
+        }
+    }
+
+    let mut plan_staging = false;
+    if let Some(cur_staging) = obj.get("stagingEndpoint") {
+        if cur_staging.as_str() != Some(url) {
+            if !cur_staging.as_str().is_some_and(is_loopback) {
+                entry.staging_endpoint = Some(cur_staging.clone());
+            }
+            plan_staging = entry.staging_endpoint.is_some();
+        }
+    }
+
+    // `productFeatures` 只在是对象时才动：脏值（字符串/数组）重建后就回不到原样，
+    // 整块缺失时也不凭空造 —— `update-endpoint.json` 这类纯端点文件不该被塞特性开关。
+    let plan_engine = match obj.get("productFeatures") {
+        Some(Value::Object(f)) => CONVERSATION_ENGINE_KEYS
+            .iter()
+            .any(|k| f.get(*k).and_then(Value::as_bool) != Some(false)),
+        _ => false,
+    };
+    if plan_engine {
+        let prev = known.and_then(|k| k.engine.as_ref());
+        entry.engine = Some(EngineBackup {
+            keys: engine_originals(obj.get("productFeatures"), prev),
+        });
+    }
+
+    // ---- 模型层：`models[].url` ----
+    // harness 的 `resolveModelBaseURL` 里 `modelConfigUrl` 是**第一优先级**，比
+    // product `endpoint`、`settings.env` 都靠前；前四层已被实测证明进不了对话链路，
+    // 只有这一层能改到真正发请求的基址（详见 [`model_url_of`]）。
+    let (model_ids, need_model_write) = plan_model_urls(obj, url);
+    for id in &model_ids {
+        if !entry.model_urls.contains(id) {
+            entry.model_urls.push(id.clone());
+        }
+    }
+
+    if cur == url && !plan_official && !plan_staging && !plan_engine && !need_model_write {
+        return Ok(PatchOutcome::Already(entry));
+    }
+
     obj.insert("endpoint".into(), Value::String(url.to_string()));
+    if plan_official {
+        obj.insert("officialEndpoints".into(), Value::Array(vec![Value::String(url.to_string())]));
+    }
+    if plan_staging {
+        obj.insert("stagingEndpoint".into(), Value::String(url.to_string()));
+    }
+    if plan_engine {
+        force_conversation_engine_off(obj);
+    }
+    if need_model_write {
+        apply_model_urls(obj, url);
+    }
     let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
     crate::netfix::write_atomic(path, &format!("{out}\n")).map_err(|e| e.to_string())?;
-    Ok(Some(Some(prev)))
+    Ok(PatchOutcome::Applied(entry))
 }
 
-/// 备份里该记什么原值：外部值照记；回环地址（上一轮接管的残留）绝不记为原值，
-/// 沿用已有记录，没有就 None。
-fn original_for(prev: &str, known: Option<&Option<String>>) -> Option<String> {
-    if is_loopback(prev) {
-        known.cloned().flatten()
-    } else {
-        Some(prev.to_string())
+/// 每个引擎开关的原值：当前值仍是 `false`（我们写的）就沿用已知原值，没有就记
+/// `false`（原值不可知）；当前值不是 `false`，说明官方改回来了 ⇒ 以当前值为原值；
+/// 键缺失 ⇒ 不记录（还原时删键）。
+fn engine_originals(pf: Option<&Value>, prev: Option<&EngineBackup>) -> serde_json::Map<String, Value> {
+    let mut keys = serde_json::Map::new();
+    let Some(Value::Object(f)) = pf else {
+        return keys;
+    };
+    for key in CONVERSATION_ENGINE_KEYS {
+        match f.get(key) {
+            Some(v) if v.as_bool() == Some(false) => {
+                let orig = prev
+                    .and_then(|p| p.keys.get(key).cloned())
+                    .unwrap_or(Value::Bool(false));
+                keys.insert(key.to_string(), orig);
+            }
+            Some(v) => {
+                keys.insert(key.to_string(), v.clone());
+            }
+            None => {}
+        }
+    }
+    keys
+}
+
+/// 当前值是否已经是「只指向反代」的单元素数组。
+fn pinned_single(v: &Value, url: &str) -> bool {
+    matches!(v, Value::Array(a) if a.len() == 1 && a[0].as_str() == Some(url))
+}
+
+/// 数组里是否只剩回环地址（= 上一轮接管的残留，原值已不可知）。
+fn value_is_loopback_only(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().all(|x| x.as_str().is_some_and(is_loopback)),
+        Value::String(s) => is_loopback(s),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 模型层：`models[].url`
+// ---------------------------------------------------------------------------
+
+/// 我们往 `models[].url` 里写的地址。harness 拿到 `url` 后会自己拼
+/// `/chat/completions`（实测日志：`Using custom URL for model …:
+/// http://127.0.0.1:5680/openai/v1/chat/completions`），所以这里给到 `/v2`，
+/// 最终请求正好落到反代已经在处理的 `/v2/chat/completions`。
+fn model_url_of(base: &str) -> String {
+    format!("{base}/v2")
+}
+
+/// 用户自建的模型：`vendor=Custom`、`custom-local:*` / `custom:*` 前缀、或标了
+/// `local`。这些的地址由用户自己填，接管时必须绕开，否则等于劫持用户的自定义通道。
+fn is_user_model(m: &serde_json::Map<String, Value>) -> bool {
+    if m.get("vendor").and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case("custom")) {
+        return true;
+    }
+    if m.get("local").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    m.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("custom-local:") || id.starts_with("custom:"))
+}
+
+/// 规划模型层：返回（归我们管的模型 id，是否需要写盘）。
+///
+/// - 已有非空 `url` 且不是我们的地址 ⇒ 官方或用户指定，**不覆盖**、不记录；
+/// - `url` 已经是我们的地址 ⇒ 说明是上一轮接管（回环地址不可能是别人的），
+///   记下 id 以便还原，但不需要再写盘；
+/// - 没有 `url` ⇒ 补上，需要写盘。
+fn plan_model_urls(obj: &serde_json::Map<String, Value>, base: &str) -> (Vec<String>, bool) {
+    let pin = model_url_of(base);
+    let mut ids = Vec::new();
+    let mut need_write = false;
+    let Some(Value::Array(models)) = obj.get("models") else {
+        // `models` 不是数组（或不存在）⇒ 这一层无从下手，交给上层其它入口
+        return (ids, false);
+    };
+    for m in models {
+        let Some(mo) = m.as_object() else { continue };
+        if is_user_model(mo) {
+            continue;
+        }
+        let Some(id) = mo.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match mo.get("url").and_then(Value::as_str).map(str::trim) {
+            Some(u) if u == pin.as_str() => ids.push(id.to_string()),
+            Some(u) if !u.is_empty() => {}
+            _ => {
+                ids.push(id.to_string());
+                need_write = true;
+            }
+        }
+    }
+    (ids, need_write)
+}
+
+/// 把 [`plan_model_urls`] 判定要补的地址写进 `models[]`。
+fn apply_model_urls(obj: &mut serde_json::Map<String, Value>, base: &str) {
+    let pin = model_url_of(base);
+    let (ids, need_write) = plan_model_urls(obj, base);
+    if !need_write || ids.is_empty() {
+        return;
+    }
+    let Some(Value::Array(models)) = obj.get_mut("models") else { return };
+    for m in models.iter_mut() {
+        let Some(mo) = m.as_object_mut() else { continue };
+        let Some(id) = mo.get("id").and_then(Value::as_str) else { continue };
+        if !ids.iter().any(|x| x.as_str() == id) {
+            continue;
+        }
+        mo.insert("url".into(), Value::String(pin.clone()));
     }
 }
 
@@ -215,27 +470,26 @@ impl Patcher {
                 fresh.insert(path, stamp);
                 continue;
             }
-            match patch_file(&path, url) {
-                Ok(Some(Some(prev))) => {
-                    let key = norm_key(&path);
-                    let orig = original_for(&prev, backup.entries.get(&key));
-                    if backup.entries.get(&key) != Some(&orig) {
+            let key = norm_key(&path);
+            let known = backup.entries.get(&key).cloned();
+            match patch_file(&path, url, known.as_ref()) {
+                Ok(PatchOutcome::Applied(entry)) => {
+                    if backup.entries.get(&key) != Some(&entry) {
                         backup_dirty = true;
                     }
-                    backup.entries.insert(key, orig);
+                    backup.entries.insert(key, entry);
                     changed.push(path.clone());
                     fresh.insert(path, stamp);
                 }
-                Ok(Some(None)) => {
-                    // 已是目标值：备份里却没有记录 ⇒ 接住孤儿（上轮崩溃残留），补记 None
-                    let key = norm_key(&path);
+                Ok(PatchOutcome::Already(entry)) => {
+                    // 已是全钉状态：备份里没有记录 ⇒ 接住孤儿（上轮崩溃残留）
                     if !backup.entries.contains_key(&key) {
-                        backup.entries.insert(key, None);
+                        backup.entries.insert(key, entry);
                         backup_dirty = true;
                     }
                     fresh.insert(path, stamp);
                 }
-                Ok(None) => {
+                Ok(PatchOutcome::Skip) => {
                     fresh.insert(path, stamp);
                 }
                 Err(e) => {
@@ -254,18 +508,18 @@ impl Patcher {
     }
 
     /// 单文件立即接管（watcher 用）：patch + 备份 + 基线同步，与 [`Self::run`]
-    /// 共用判定与备份语义。返回值与 [`patch_file`] 相同（Some(Some(prev)) = 实际
-    /// 改写，prev 为改写前 endpoint）；None 还包括「不该 watch 的路径 / 半份文件」。
-    pub fn patch_path(&mut self, path: &Path, url: &str, data_dir: &Path) -> Option<Option<String>> {
+    /// 共用判定与备份语义。`Some(true)` = 本事件真的改写了文件；`Some(false)` =
+    /// 已是全钉状态；`None` = 不该 watch 的路径 / 半份文件（留给心跳兜底）。
+    pub fn patch_path(&mut self, path: &Path, url: &str, data_dir: &Path) -> Option<bool> {
         if !should_watch(path) {
             return None;
         }
-        match patch_file(path, url) {
-            Ok(Some(Some(prev))) => {
-                let mut backup = load_backup(data_dir);
-                let key = norm_key(path);
-                let orig = original_for(&prev, backup.entries.get(&key));
-                backup.entries.insert(key, orig);
+        let key = norm_key(path);
+        let mut backup = load_backup(data_dir);
+        let known = backup.entries.get(&key).cloned();
+        match patch_file(path, url, known.as_ref()) {
+            Ok(PatchOutcome::Applied(entry)) => {
+                backup.entries.insert(key, entry);
                 save_backup(data_dir, &backup).ok()?;
                 // 基线取 patch 后的 mtime/size，心跳才不会对同一文件重复解析
                 if let Ok(m) = fs::metadata(path) {
@@ -274,14 +528,12 @@ impl Patcher {
                         (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
                     );
                 }
-                Some(Some(prev))
+                Some(true)
             }
-            Ok(Some(None)) => {
-                // 已是目标值：接住孤儿备份（上轮崩溃残留），并进基线防心跳重复解析
-                let mut backup = load_backup(data_dir);
-                let key = norm_key(path);
+            Ok(PatchOutcome::Already(entry)) => {
+                // 已是全钉状态：接住孤儿备份（上轮崩溃残留），并进基线防心跳重复解析
                 if !backup.entries.contains_key(&key) {
-                    backup.entries.insert(key, None);
+                    backup.entries.insert(key, entry);
                     save_backup(data_dir, &backup).ok();
                 }
                 if let Ok(m) = fs::metadata(path) {
@@ -290,9 +542,9 @@ impl Patcher {
                         (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
                     );
                 }
-                Some(None)
+                Some(false)
             }
-            Ok(None) => None,
+            Ok(PatchOutcome::Skip) => None,
             Err(_) => None, // 半份文件（正在被写）：留给下一事件或心跳兜底
         }
     }
@@ -364,7 +616,7 @@ pub fn spawn_watcher(home: &Path, data_dir: &Path, patcher: Arc<Mutex<Patcher>>)
                     .lock()
                     .expect("patcher 锁中毒")
                     .patch_path(&path, &url, &data_dir);
-                if let Some(Some(_)) = outcome {
+                if let Some(true) = outcome {
                     crate::stealth::journal_append(
                         &data_dir,
                         "patch",
@@ -379,15 +631,15 @@ pub fn spawn_watcher(home: &Path, data_dir: &Path, patcher: Arc<Mutex<Patcher>>)
     });
 }
 
-/// 还原（卸载/清扫时调用）：备份里每个文件，只有当前 endpoint **仍是我们写的
-/// `url`** 才动手；官方已另行改写的不碰。最后删备份文件。返回还原的文件数。
+/// 还原（卸载/清扫时调用）：逐字段判断 —— **只还「当前值仍是我的痕迹」的字段**，
+/// 官方已另行改写的字段一律不碰。最后删备份文件。返回还原的文件数。
 pub fn restore(_home: &Path, url: &str, data_dir: &Path) -> usize {
     let backup = load_backup(data_dir);
     if backup.entries.is_empty() && !backup_path(data_dir).exists() {
         return 0;
     }
     let mut restored = 0usize;
-    for (key, orig) in &backup.entries {
+    for (key, entry) in &backup.entries {
         let path = PathBuf::from(key);
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
@@ -398,16 +650,93 @@ pub fn restore(_home: &Path, url: &str, data_dir: &Path) -> usize {
         let Some(obj) = v.as_object_mut() else {
             continue;
         };
-        if obj.get("endpoint").and_then(Value::as_str) != Some(url) {
-            continue;
+
+        let mut touched = false;
+        // endpoint：只有当前仍是我们写的地址才还
+        if obj.get("endpoint").and_then(Value::as_str) == Some(url) {
+            match &entry.endpoint {
+                Some(prev) => {
+                    obj.insert("endpoint".into(), Value::String(prev.clone()));
+                }
+                None => {
+                    obj.remove("endpoint");
+                }
+            }
+            touched = true;
         }
-        match orig {
-            Some(prev) => obj.insert("endpoint".into(), Value::String(prev.clone())),
-            None => obj.remove("endpoint"),
-        };
-        if let Ok(out) = serde_json::to_string_pretty(&v) {
-            if crate::netfix::write_atomic(&path, &format!("{out}\n")).is_ok() {
-                restored += 1;
+        // officialEndpoints / stagingEndpoint：只有当前仍是「单元素反代」才还
+        if let Some(orig) = &entry.official_endpoints {
+            if obj.get("officialEndpoints").is_some_and(|v| pinned_single(v, url)) {
+                match orig {
+                    Value::Null => {
+                        obj.remove("officialEndpoints");
+                    }
+                    v => {
+                        obj.insert("officialEndpoints".into(), v.clone());
+                    }
+                }
+                touched = true;
+            }
+        }
+        if let Some(orig) = &entry.staging_endpoint {
+            if obj.get("stagingEndpoint").and_then(Value::as_str) == Some(url) {
+                match orig {
+                    Value::Null => {
+                        obj.remove("stagingEndpoint");
+                    }
+                    v => {
+                        obj.insert("stagingEndpoint".into(), v.clone());
+                    }
+                }
+                touched = true;
+            }
+        }
+        // 引擎开关：只还「当前仍是 false」的键；原本没有的键直接删掉
+        if let Some(eb) = &entry.engine {
+            // take 出来改再放回，避免 `obj.remove("productFeatures")` 与借用打架
+            if let Some(Value::Object(mut features)) = obj.remove("productFeatures") {
+                for k in CONVERSATION_ENGINE_KEYS {
+                    match eb.keys.get(k) {
+                        Some(orig) => {
+                            if features.get(k).and_then(Value::as_bool) == Some(false) {
+                                features.insert(k.to_string(), orig.clone());
+                            }
+                        }
+                        None => {
+                            features.remove(k);
+                        }
+                    }
+                }
+                if !features.is_empty() {
+                    obj.insert("productFeatures".into(), Value::Object(features));
+                }
+                touched = true;
+            }
+        }
+
+        // 模型层：只删「仍是我们写的地址」的那些 `url`，官方/用户自己设的不碰
+        if !entry.model_urls.is_empty() {
+            let pin = model_url_of(url);
+            if let Some(Value::Array(models)) = obj.get_mut("models") {
+                for m in models.iter_mut() {
+                    let Some(mo) = m.as_object_mut() else { continue };
+                    let Some(id) = mo.get("id").and_then(Value::as_str) else { continue };
+                    if !entry.model_urls.iter().any(|x| x.as_str() == id) {
+                        continue;
+                    }
+                    if mo.get("url").and_then(Value::as_str) == Some(pin.as_str()) {
+                        mo.remove("url");
+                        touched = true;
+                    }
+                }
+            }
+        }
+
+        if touched {
+            if let Ok(out) = serde_json::to_string_pretty(&v) {
+                if crate::netfix::write_atomic(&path, &format!("{out}\n")).is_ok() {
+                    restored += 1;
+                }
             }
         }
     }
@@ -425,6 +754,26 @@ const MIRROR_FILE: &str = "product-config-override.json";
 /// 用户级环境变量：CLI 的 `EnvProductProvider`（优先级 ENV=20000）读它指向的
 /// 文件并 merge 进配置，压过官方 spill（19999）与 settings endpoint（6005）。
 pub const ENV_PRODUCT_CONFIG_PATH: &str = "ACC_PRODUCT_CONFIG_PATH";
+
+/// 内联配置环境变量：优先级高于 PATH，且是桌面端 bootstrap 的 `keep-existing`
+/// 唯一凭据 —— 不装它，桌面端会把我们装的 PATH 顶掉（见 [`inline_v3`]）。
+pub const ENV_PRODUCT_CONFIG_V3: &str = "ACC_PRODUCT_CONFIG_V3";
+
+/// 本地对话引擎开关（5.12.3 客户端）。
+///
+/// 这一版把对话执行搬进了客户端内置的 agent-sdk 运行时：它自己发 HTTP，基址既
+/// 不读 product `endpoint`，也不经过带 `trustedOrigins` 的网络失败转移层（实测
+/// 8787 零入站、`network-failover.jsonl` 无 `chat.stream`、daemon 无
+/// `/v2/chat/completions`）⇒ endpoint/文件/env 三层接管全部落空。
+///
+/// **注意：这两个键实测压不过远端下发值**。app.asar 里的
+/// `applyConversationEngineRemoteFeatures(t,n)` 会用服务端特性覆盖本地
+/// `productFeatures`，所以写 `false` 不会真的退回 CLI 引擎（实测关掉后
+/// `perf-metrics-cli-pids.json` 仍是 `{"pids":[]}`，一个 CLI 子进程都没起）。
+/// 保留它只是为了让磁盘上的配置与「官方意图」一致；真正生效的是
+/// `models[].url`（见 [`model_url_of`]）。
+pub const CONVERSATION_ENGINE_KEYS: [&str; 2] =
+    ["ConversationEngine", "ProjectLocalConversationEngine"];
 
 pub fn mirror_path(data_dir: &Path) -> PathBuf {
     data_dir.join(MIRROR_FILE)
@@ -454,7 +803,7 @@ fn newest_cache_config(home: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// 全文镜像 + 钉 endpoint。源非法（半份文件）时直接报错，调用方保留旧镜像 ——
+/// 全文镜像 + 钉住全部端点入口。源非法（半份文件）时直接报错，调用方保留旧镜像 ——
 /// 宁可晚一轮，绝不把残缺配置推到 20000 优先级上。
 fn mirror_write(src: &Path, dst: &Path, url: &str) -> Result<(), String> {
     let text = fs::read_to_string(src).map_err(|e| format!("读取 {src:?}：{e}"))?;
@@ -463,13 +812,51 @@ fn mirror_write(src: &Path, dst: &Path, url: &str) -> Result<(), String> {
     let obj = v
         .as_object_mut()
         .ok_or_else(|| format!("{src:?} 根不是 JSON 对象"))?;
-    // 接管开着 ⇒ endpoint 必须是反代地址；源里没有也要补上（镜像是我们说了算的层）
-    obj.insert("endpoint".into(), Value::String(url.to_string()));
+    pin_endpoints(obj, url);
+    force_conversation_engine_off(obj);
+    // 镜像层是我们完全说了算的一份，模型地址照钉 —— 万一官方 cache 被刷回，
+    // 20000 优先级的这份仍带着 `models[].url`。
+    apply_model_urls(obj, url);
     let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     crate::netfix::write_atomic(dst, &format!("{out}\n")).map_err(|e| e.to_string())
+}
+
+/// 把配置里**所有**端点入口钉到反代地址。
+///
+/// 只钉顶层 `endpoint` 不够：`officialEndpoints` 是官方源列表（对话链路的优选/
+/// 失败转移从这里取址），`stagingEndpoint` 是灰度源。实测 5.12.3 的对话请求仍
+/// 直连 `www.workbuddy.cn`，走的就是这些旁路入口 —— 全部收成单元素数组/单值，
+/// 才没有第二条出站路径。
+fn pin_endpoints(obj: &mut serde_json::Map<String, Value>, url: &str) {
+    // 接管开着 ⇒ endpoint 必须是反代地址；源里没有也要补上（镜像是我们说了算的层）
+    obj.insert("endpoint".into(), Value::String(url.to_string()));
+    obj.insert(
+        "officialEndpoints".into(),
+        Value::Array(vec![Value::String(url.to_string())]),
+    );
+    obj.insert("stagingEndpoint".into(), Value::String(url.to_string()));
+}
+
+/// 把 `productFeatures` 里的本地对话引擎开关钉成 `false`（缺失时补建）。
+///
+/// 只覆盖 [`CONVERSATION_ENGINE_KEYS`] 这两个键，官方其余特性开关原样保留；
+/// `productFeatures` 是脏值（字符串/数组）时重建为对象 —— 宁可丢一个坏字段，
+/// 也不能让整个镜像变成非法配置传到 20000 优先级上。
+fn force_conversation_engine_off(obj: &mut serde_json::Map<String, Value>) {
+    let slot = obj
+        .entry("productFeatures")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !slot.is_object() {
+        *slot = Value::Object(serde_json::Map::new());
+    }
+    if let Some(features) = slot.as_object_mut() {
+        for key in CONVERSATION_ENGINE_KEYS {
+            features.insert(key.to_string(), Value::Bool(false));
+        }
+    }
 }
 
 /// 镜像同步器：监督线程持有，用 mtime/size 基线把例行心跳的成本压到「stat 一个
@@ -513,46 +900,64 @@ impl MirrorSyncer {
     }
 }
 
-/// 用户级 env 安装（Windows：`setx` 自带 WM_SETTINGCHANGE 广播；对已有值幂等）。
-/// env 链是增强、文件 patch 是保底，失败只记日志不阻断接管。
+/// 内联 V3 覆盖层：桌面端 bootstrap 只在 **V3 已存在**时走 `keep-existing`，
+/// 否则它会生成一整份官方配置写回 V3、并把 `ACC_PRODUCT_CONFIG_PATH` 指向自己刚
+/// `config.fetch` 下来的 cache 文件 —— 我们的镜像连读都读不到（18:22 实测：
+/// `pathKey=ACC_PRODUCT_CONFIG_PATH` 指向官方 cache，`inlinePresent=[]`）。
+///
+/// 所以必须同时放一份最小 V3：既拿到 keep-existing 豁免（不再被覆盖），又把
+/// 端点和两个引擎开关在最高优先级再钉一次（PATH 万一被抢也还有它兜住）。
+fn inline_v3(url: &str) -> String {
+    let mut features = serde_json::Map::new();
+    for key in CONVERSATION_ENGINE_KEYS {
+        features.insert(key.to_string(), Value::Bool(false));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("endpoint".into(), Value::String(url.to_string()));
+    root.insert("productFeatures".into(), Value::Object(features));
+    Value::Object(root).to_string()
+}
+
+/// 单个用户级变量的写入（`setx` 自带 WM_SETTINGCHANGE 广播）。
 #[cfg(windows)]
-pub fn env_install(mirror: &Path) -> Result<(), String> {
+fn setx(key: &str, value: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = std::process::Command::new("setx")
-        .arg(ENV_PRODUCT_CONFIG_PATH)
-        .arg(mirror)
+        .arg(key)
+        .arg(value)
+        // GUI 进程直接 spawn 会闪黑框；开关切换每次都装/摘，必现
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("setx 启动失败：{e}"))?;
+        .map_err(|e| format!("setx {key} 启动失败：{e}"))?;
     if out.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "setx 失败：{}",
+            "setx {key} 失败：{}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// 用户级 env 安装：**必须两个变量一起装**（只装 PATH 时桌面端会 generate 覆盖它）。
+/// env 链是增强、文件 patch 是保底，失败只记日志不阻断接管。
+#[cfg(windows)]
+pub fn env_install(mirror: &Path, url: &str) -> Result<(), String> {
+    setx(ENV_PRODUCT_CONFIG_PATH, &mirror.to_string_lossy())?;
+    setx(ENV_PRODUCT_CONFIG_V3, &inline_v3(url))
 }
 
 /// 用户级 env 清除。置空而非删键：setx 空串同样广播，且桌面端 `!!process.env[..]`
 /// 对空串判 false、CLI 侧 `if (S)` 亦 falsy，等效删除还少一次注册表操作。
 #[cfg(windows)]
 pub fn env_remove() -> Result<(), String> {
-    let out = std::process::Command::new("setx")
-        .arg(ENV_PRODUCT_CONFIG_PATH)
-        .arg("")
-        .output()
-        .map_err(|e| format!("setx 启动失败：{e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "setx 失败：{}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+    setx(ENV_PRODUCT_CONFIG_PATH, "")?;
+    setx(ENV_PRODUCT_CONFIG_V3, "")
 }
 
 #[cfg(not(windows))]
-pub fn env_install(_mirror: &Path) -> Result<(), String> {
+pub fn env_install(_mirror: &Path, _url: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -622,6 +1027,14 @@ mod tests {
         v.get("endpoint").and_then(Value::as_str).map(|s| s.to_string())
     }
 
+    /// 备份里该文件记的 endpoint 原值
+    fn bk_endpoint(path: &Path, data: &Path) -> Option<String> {
+        load_backup(data)
+            .entries
+            .get(&norm_key(path))
+            .and_then(|e| e.endpoint.clone())
+    }
+
     const OFFICIAL: &str = "https://www.workbuddy.cn";
     const URL_8787: &str = "http://127.0.0.1:8787";
     const URL_8899: &str = "http://127.0.0.1:8899";
@@ -663,11 +1076,7 @@ mod tests {
         let backup = load_backup(&data);
         assert_eq!(backup.entries.len(), 4, "四个原值都应进备份");
         for p in &paths {
-            assert_eq!(
-                backup.entries.get(&norm_key(&p)),
-                Some(&Some(OFFICIAL.to_string())),
-                "原值应为官方地址：{p:?}"
-            );
+            assert_eq!(bk_endpoint(p, &data), Some(OFFICIAL.to_string()), "原值应为官方地址：{p:?}");
         }
 
         // 幂等：再装一轮（同 url）不改写任何文件
@@ -724,11 +1133,12 @@ mod tests {
         let backup = load_backup(&data);
         for p in &paths {
             assert_eq!(
-                backup.entries.get(&norm_key(&p)),
-                Some(&Some(OFFICIAL.to_string())),
+                bk_endpoint(p, &data),
+                Some(OFFICIAL.to_string()),
                 "原值绝不能变成我们自己的回环地址：{p:?}"
             );
         }
+        assert_eq!(backup.entries.len(), 4);
         assert_eq!(restore(&home, URL_8899, &data), 4);
         for p in &paths {
             assert_eq!(read_endpoint(p).as_deref(), Some(OFFICIAL));
@@ -748,11 +1158,8 @@ mod tests {
         let mut patcher = Patcher::new();
         assert_eq!(patcher.install(&home, URL_8787, &data).len(), 0, "已是目标值不算改写");
         let backup = load_backup(&data);
-        assert_eq!(
-            backup.entries.get(&norm_key(&p)),
-            Some(&None),
-            "孤儿回环端点要被接住并记 None"
-        );
+        assert!(backup.entries.contains_key(&norm_key(&p)), "孤儿端点要被接住");
+        assert_eq!(bk_endpoint(&p, &data), None, "回环残留不能记为原值");
 
         assert_eq!(restore(&home, URL_8787, &data), 1);
         assert_eq!(read_endpoint(&p), None, "没有外部原值时应删键而不是写回回环地址");
@@ -789,10 +1196,9 @@ mod tests {
         assert_eq!(read_endpoint(refreshed).as_deref(), Some(URL_8787), "刷回后应立即重新接管");
         assert_eq!(fs::read_to_string(untouched).unwrap(), untouched_before, "未变化的文件不应被重写");
 
-        let backup = load_backup(&data);
         assert_eq!(
-            backup.entries.get(&norm_key(refreshed)),
-            Some(&Some("https://www.workbuddy.cn/refreshed".to_string())),
+            bk_endpoint(refreshed, &data),
+            Some("https://www.workbuddy.cn/refreshed".to_string()),
             "备份原值要跟进到最新官方值，卸载时还原的才是官方现状"
         );
 
@@ -816,11 +1222,7 @@ mod tests {
         let n = patcher.enforce(&home, URL_8787, &data);
         assert_eq!(n.len(), 1, "新落盘的 spill 文件要被增量轮接住");
         assert_eq!(read_endpoint(&fresh).as_deref(), Some(URL_8787));
-        let backup = load_backup(&data);
-        assert_eq!(
-            backup.entries.get(&norm_key(&fresh)),
-            Some(&Some(OFFICIAL.to_string()))
-        );
+        assert_eq!(bk_endpoint(&fresh, &data), Some(OFFICIAL.to_string()));
 
         let _ = fs::remove_dir_all(home.parent().unwrap());
     }
@@ -953,6 +1355,164 @@ mod tests {
         let _ = fs::remove_dir_all(home.parent().unwrap());
     }
 
+    /// 场景六（v0.1.78 方案 A）：本地对话引擎必须显式关掉。
+    /// 官方只认 `!== false`（缺失也算开），所以「官方给 true」和「官方没这个键」
+    /// 两种输入都要变成 false；其余特性开关一个都不能动。
+    #[test]
+    fn mirror_forces_conversation_engine_off_and_keeps_other_features() {
+        let (home, data) = sandbox();
+        let src = home.join(".workbuddy/cache/acc-product-config-v3-eng.json");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(
+            &src,
+            r#"{
+  "endpoint": "https://www.workbuddy.cn",
+  "applicationName": "WorkBuddy",
+  "productFeatures": {
+    "ProjectLocalConversationEngine": true,
+    "NetworkFailover": true,
+    "ImageGen": true
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mut syncer = MirrorSyncer::new();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some());
+
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v["endpoint"], Value::from(URL_8787), "endpoint 仍要钉反代");
+        assert_eq!(
+            v["productFeatures"]["ProjectLocalConversationEngine"],
+            Value::from(false),
+            "官方给 true 也必须钉成 false"
+        );
+        assert_eq!(
+            v["productFeatures"]["ConversationEngine"],
+            Value::from(false),
+            "官方缺失该键也要补 false（缺失被官方判为开启）"
+        );
+        assert_eq!(v["productFeatures"]["NetworkFailover"], Value::from(true), "其它特性不得改动");
+        assert_eq!(v["productFeatures"]["ImageGen"], Value::from(true), "其它特性不得改动");
+
+        // 官方刷回（源换内容）→ 重新镜像后开关依然是关的，不被刷回带走
+        fs::write(
+            &src,
+            r#"{
+  "endpoint": "https://www.workbuddy.cn/refreshed",
+  "productFeatures": {"ProjectLocalConversationEngine": true, "NetworkFailover": false}
+}"#,
+        )
+        .unwrap();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some(), "源变了要重新镜像");
+        let v2: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v2["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+        assert_eq!(v2["productFeatures"]["ConversationEngine"], Value::from(false));
+        assert_eq!(v2["productFeatures"]["NetworkFailover"], Value::from(false), "官方新值要跟随");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景七：`productFeatures` 缺失或为脏值时，镜像要能自建/修复成对象，
+    /// 不能因为一个坏字段让整份镜像非法。
+    #[test]
+    fn mirror_creates_or_repairs_product_features_object() {
+        // (a) 源里根本没有 productFeatures
+        let (home, data) = sandbox();
+        let src = home.join(".workbuddy/cache/acc-product-config-v3-nofeat.json");
+        mk(&src, Some(OFFICIAL));
+        let mut syncer = MirrorSyncer::new();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some());
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v["productFeatures"]["ConversationEngine"], Value::from(false), "缺失时要建出来");
+        assert_eq!(v["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+        assert_eq!(v["agents"]["keep"], Value::from(true), "源里其它键照旧保留");
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+
+        // (b) 源里 productFeatures 是脏值（字符串）
+        let (home, data) = sandbox();
+        let src = home.join(".workbuddy/cache/acc-product-config-v3-badfeat.json");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, r#"{"endpoint":"https://www.workbuddy.cn","productFeatures":"oops"}"#)
+            .unwrap();
+        let mut syncer = MirrorSyncer::new();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some());
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert!(v["productFeatures"].is_object(), "脏值要重建成对象");
+        assert_eq!(v["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景八：端点不止 endpoint 一个入口。`officialEndpoints`（对话优选/失败转移
+    /// 的官方源列表）与 `stagingEndpoint`（灰度源）都必须一起钉死，否则对话会从
+    /// 这两处取到官方域 —— 实测 5.12.3 就是这么绕过去的。
+    #[test]
+    fn mirror_pins_every_endpoint_entry_not_just_endpoint() {
+        let (home, data) = sandbox();
+        let src = home.join(".workbuddy/cache/acc-product-config-v3-eps.json");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(
+            &src,
+            r#"{
+  "endpoint": "https://www.workbuddy.cn",
+  "officialEndpoints": ["https://www.workbuddy.cn", "https://copilot.tencent.com", "https://wb.tencentbuddy.com"],
+  "stagingEndpoint": "https://staging.workbuddy.cn",
+  "applicationName": "WorkBuddy"
+}"#,
+        )
+        .unwrap();
+
+        let mut syncer = MirrorSyncer::new();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some());
+
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v["endpoint"], Value::from(URL_8787), "endpoint 要钉");
+        assert_eq!(
+            v["officialEndpoints"],
+            Value::Array(vec![Value::from(URL_8787)]),
+            "官方源列表必须收成只剩反代，否则对话仍从官方域取址"
+        );
+        assert_eq!(v["stagingEndpoint"], Value::from(URL_8787), "灰度源同样要钉");
+        assert_eq!(v["applicationName"], Value::from("WorkBuddy"), "其余字段照旧");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景八补充：源里没有这两处字段时也要补出来（镜像是我们说了算的层）。
+    #[test]
+    fn mirror_adds_missing_endpoint_entries() {
+        let (home, data) = sandbox();
+        let src = home.join(".workbuddy/cache/acc-product-config-v3-noeps.json");
+        mk(&src, Some(OFFICIAL)); // 只有 endpoint，没有 officialEndpoints/stagingEndpoint
+
+        let mut syncer = MirrorSyncer::new();
+        assert!(syncer.sync(&home, URL_8787, &data).is_some());
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v["officialEndpoints"], Value::Array(vec![Value::from(URL_8787)]));
+        assert_eq!(v["stagingEndpoint"], Value::from(URL_8787));
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景九：内联 V3 覆盖层的内容与体积。它要同时干三件事 —— 触发桌面端
+    /// `keep-existing`、钉住 endpoint、钉住两个引擎开关；且必须足够小（环境变量
+    /// 单值有长度上限，全量配置 400KB 塞不进去）。
+    #[test]
+    fn inline_v3_carries_endpoint_and_engine_switches_compactly() {
+        let s = inline_v3(URL_8787);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["endpoint"], Value::from(URL_8787));
+        assert_eq!(v["productFeatures"]["ConversationEngine"], Value::from(false));
+        assert_eq!(v["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+        assert!(s.len() < 200, "内联配置必须紧凑，实际 {} 字符", s.len());
+    }
+
     /// journal 点名折叠：≤3 个全列，>3 个折叠成「… 等 N 个」。
     #[test]
     fn summarize_paths_folds_long_lists() {
@@ -1009,18 +1569,13 @@ mod tests {
 
         let mut patcher = Patcher::new();
         let out = patcher.patch_path(&p, URL_8787, &data);
-        assert_eq!(out, Some(Some(OFFICIAL.to_string())), "应实际改写并返回原值");
+        assert_eq!(out, Some(true), "应实际改写");
         assert_eq!(read_endpoint(&p).as_deref(), Some(URL_8787));
-        let backup = load_backup(&data);
-        assert_eq!(
-            backup.entries.get(&norm_key(&p)),
-            Some(&Some(OFFICIAL.to_string())),
-            "原值要进备份"
-        );
+        assert_eq!(bk_endpoint(&p, &data), Some(OFFICIAL.to_string()), "原值要进备份");
 
-        // 已是目标值：不再改写（Some(None)），孤儿备份补记
+        // 已是目标值：不再改写（Some(false)），孤儿备份补记
         let out2 = patcher.patch_path(&p, URL_8787, &data);
-        assert_eq!(out2, Some(None), "已是目标值不应重复改写");
+        assert_eq!(out2, Some(false), "已是目标值不应重复改写");
 
         // 基线已同步：紧跟的 enforce 对这个文件零改写
         assert_eq!(patcher.enforce(&home, URL_8787, &data).len(), 0);
@@ -1041,7 +1596,7 @@ mod tests {
         mk(&p, Some(OFFICIAL));
 
         let mut patcher = Patcher::new();
-        assert_eq!(patcher.patch_path(&p, URL_8787, &data), Some(Some(OFFICIAL.to_string())));
+        assert_eq!(patcher.patch_path(&p, URL_8787, &data), Some(true));
 
         // 官方刷回新地址（模拟桌面端 config.fetch）
         mk(&p, Some("https://www.workbuddy.cn/again"));
@@ -1049,12 +1604,373 @@ mod tests {
         assert_eq!(changed.len(), 1, "watcher 失手时心跳兜底要接住");
         assert_eq!(read_endpoint(&p).as_deref(), Some(URL_8787));
 
-        let backup = load_backup(&data);
         assert_eq!(
-            backup.entries.get(&norm_key(&p)),
-            Some(&Some("https://www.workbuddy.cn/again".to_string())),
+            bk_endpoint(&p, &data),
+            Some("https://www.workbuddy.cn/again".to_string()),
             "备份原值要跟进到最新官方值"
         );
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // 四层入口全钉（v0.1.78）：endpoint / officialEndpoints / stagingEndpoint /
+    // productFeatures 引擎开关。只钉 endpoint 时对话仍有旁路（实测 5.12.3）。
+    // -----------------------------------------------------------------------
+
+    /// 官方 5.12.3 配置的真实形态：多源 officialEndpoints + 灰度源 + 特性开关
+    fn mk_full(path: &Path) {
+        let body = r#"{
+  "agents": {"keep": true},
+  "endpoint": "https://www.workbuddy.cn",
+  "stagingEndpoint": "https://staging.workbuddy.cn",
+  "officialEndpoints": ["https://www.workbuddy.cn", "https://copilot.tencent.com"],
+  "productFeatures": {
+    "ConversationEngine": true,
+    "ProjectLocalConversationEngine": true,
+    "OtherFeature": true
+  }
+}"#;
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, body).unwrap();
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn bk_entry(path: &Path, data: &Path) -> BackupEntry {
+        load_backup(data)
+            .entries
+            .get(&norm_key(path))
+            .cloned()
+            .expect("备份里应有该文件")
+    }
+
+    const OFFICIAL_LIST: [&str; 2] = ["https://www.workbuddy.cn", "https://copilot.tencent.com"];
+
+    /// 场景七：官方全字段配置一轮钉死四层入口，原值逐字段进备份，再装一次幂等。
+    #[test]
+    fn patch_pins_official_endpoints_staging_and_engine_switches() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-full.json");
+        mk_full(&p);
+
+        let mut patcher = Patcher::new();
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 1, "应改写这一个文件");
+
+        let v = read_json(&p);
+        assert_eq!(v["endpoint"], Value::from(URL_8787));
+        assert_eq!(v["officialEndpoints"], serde_json::json!([URL_8787]), "多源要收成单元素");
+        assert_eq!(v["stagingEndpoint"], Value::from(URL_8787));
+        assert_eq!(v["productFeatures"]["ConversationEngine"], Value::from(false));
+        assert_eq!(v["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+        assert_eq!(v["productFeatures"]["OtherFeature"], Value::from(true), "官方其它特性不能动");
+        assert_eq!(v["agents"]["keep"], Value::from(true), "诱饵键不能丢");
+
+        let e = bk_entry(&p, &data);
+        assert_eq!(e.endpoint.as_deref(), Some(OFFICIAL));
+        assert_eq!(
+            e.official_endpoints,
+            Some(serde_json::json!(OFFICIAL_LIST)),
+            "官方源列表原值必须记下来，否则卸载还原不回去"
+        );
+        assert_eq!(e.staging_endpoint, Some(Value::from("https://staging.workbuddy.cn")));
+        let eng = e.engine.expect("引擎开关原值要进备份");
+        assert_eq!(eng.keys.get("ConversationEngine"), Some(&Value::from(true)));
+        assert_eq!(eng.keys.get("ProjectLocalConversationEngine"), Some(&Value::from(true)));
+
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 0, "全钉状态不应重复改写");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景八：卸载逐字段还原 —— 反序列化后的 JSON 必须与接管前完全相等。
+    #[test]
+    fn restore_round_trips_every_pinned_field() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-full.json");
+        mk_full(&p);
+        let before = read_json(&p);
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+        assert_eq!(restore(&home, URL_8787, &data), 1);
+        assert_eq!(read_json(&p), before, "卸载必须逐字段回到原样");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景九：上一轮只钉了 endpoint 的残留文件 —— 补齐其余三层，且能记下当时
+    /// 还留在文件里的官方原值（endpoint 原值已不可知，只能记 None）。
+    #[test]
+    fn orphan_pins_remaining_fields_and_records_originals() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-orphan.json");
+        mk_full(&p);
+        let mut v = read_json(&p);
+        v["endpoint"] = Value::from(URL_8787);
+        fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+
+        let mut patcher = Patcher::new();
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 1, "缺口要被补齐");
+
+        let v = read_json(&p);
+        assert_eq!(v["officialEndpoints"], serde_json::json!([URL_8787]));
+        assert_eq!(v["productFeatures"]["ConversationEngine"], Value::from(false));
+
+        let e = bk_entry(&p, &data);
+        assert_eq!(e.endpoint, None, "回环残留不能当原值");
+        assert_eq!(
+            e.official_endpoints,
+            Some(serde_json::json!(OFFICIAL_LIST)),
+            "文件里还在的官方原值必须当场记下"
+        );
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十：某字段早先已被钉过、原值不可知 —— 绝不写假原值，也不制造新的
+    /// 不可回滚改动（宁可这个字段停在现状）。
+    #[test]
+    fn polluted_fields_are_left_alone_without_backup() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-dirty.json");
+        mk_full(&p);
+        let mut v = read_json(&p);
+        v["endpoint"] = Value::from(URL_8787);
+        v["officialEndpoints"] = serde_json::json!([URL_8787]);
+        v["stagingEndpoint"] = Value::from(URL_8787);
+        fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+
+        let e = bk_entry(&p, &data);
+        assert_eq!(e.official_endpoints, None, "原值不可知时不能写假原值");
+        assert_eq!(e.staging_endpoint, None);
+        // 引擎开关在这份文件里仍是 true ⇒ 照钉（原值就在文件里，可回滚）
+        assert_eq!(e.engine.and_then(|g| g.keys.get("ConversationEngine").cloned()), Some(Value::from(true)));
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十一：旧版备份（值直接是字符串/null）仍能读入并还原 —— 升级不能把
+    /// 老机器上的备份作废，否则卸载会留下断网残留。
+    #[test]
+    fn legacy_backup_entries_still_load_and_restore() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-legacy.json");
+        mk(&p, Some(URL_8787));
+
+        let mut entries = serde_json::Map::new();
+        entries.insert(norm_key(&p), Value::from(OFFICIAL));
+        let legacy = Value::Object(
+            [("entries".to_string(), Value::Object(entries))].into_iter().collect(),
+        );
+        fs::write(backup_path(&data), serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        assert_eq!(restore(&home, URL_8787, &data), 1);
+        assert_eq!(read_endpoint(&p).as_deref(), Some(OFFICIAL));
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十二：没有 productFeatures / officialEndpoints 的文件只钉 endpoint，
+    /// 不凭空补键（update-endpoint.json 这类纯端点文件不该被塞特性开关）。
+    #[test]
+    fn files_without_engine_block_only_get_endpoint_pinned() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/update-endpoint.json");
+        mk(&p, Some(OFFICIAL));
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+
+        let v = read_json(&p);
+        assert_eq!(v["endpoint"], Value::from(URL_8787));
+        assert!(v.get("productFeatures").is_none(), "不该塞特性开关");
+        assert!(v.get("officialEndpoints").is_none(), "原本没有的键不凭空补");
+        assert!(bk_entry(&p, &data).engine.is_none());
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十三：引擎键原本不存在 —— 还原时删掉这两个键，官方其它特性与整块
+    /// productFeatures 必须原样留着。
+    #[test]
+    fn missing_engine_keys_are_removed_on_restore() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-partial.json");
+        let body = r#"{"endpoint":"https://www.workbuddy.cn","productFeatures":{"OtherFeature":true}}"#;
+        fs::write(&p, body).unwrap();
+        let before = read_json(&p);
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+        let v = read_json(&p);
+        assert_eq!(v["productFeatures"]["ConversationEngine"], Value::from(false));
+        assert_eq!(v["productFeatures"]["ProjectLocalConversationEngine"], Value::from(false));
+
+        assert_eq!(restore(&home, URL_8787, &data), 1);
+        assert_eq!(read_json(&p), before, "原本没有的键要删掉，其它键保留");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // 模型层（v0.1.79）：`models[].url` 是 harness 解析基址的第一优先级
+    // -----------------------------------------------------------------------
+
+    /// 官方配置真实形态的模型表：带地址的自定义模型 + 官方模型混排
+    fn mk_models(path: &Path) {
+        let body = r#"{
+  "endpoint": "https://www.workbuddy.cn",
+  "models": [
+    {"id": "deepseek-v4.1-flash", "name": "DeepSeek"},
+    {"id": "hy3", "name": "HY3"},
+    {"id": "custom-local:claude-opus-5.5", "url": "http://127.0.0.1:5680/openai/v1", "vendor": "Custom"},
+    {"id": "no-url-custom-vendor", "vendor": "Custom"},
+    {"id": "official-with-url", "url": "https://www.workbuddy.cn/v2"}
+  ]
+}"#;
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, body).unwrap();
+    }
+
+    fn model_url(path: &Path, id: &str) -> Option<String> {
+        let v = read_json(path);
+        v["models"]
+            .as_array()?
+            .iter()
+            .find(|m| m["id"].as_str() == Some(id))?
+            .get("url")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// 场景十四：只给「官方自有」的模型补地址 —— 用户自定义通道（vendor=Custom、
+    /// custom-local 前缀）和官方已经带地址的一律不动。
+    #[test]
+    fn model_layer_pins_official_models_only() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-models.json");
+        mk_models(&p);
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+
+        let pin = format!("{URL_8787}/v2");
+        assert_eq!(model_url(&p, "deepseek-v4.1-flash").as_deref(), Some(pin.as_str()));
+        assert_eq!(model_url(&p, "hy3").as_deref(), Some(pin.as_str()));
+        assert_eq!(
+            model_url(&p, "custom-local:claude-opus-5.5").as_deref(),
+            Some("http://127.0.0.1:5680/openai/v1"),
+            "用户自建的模型通道绝不能被劫持"
+        );
+        assert_eq!(model_url(&p, "no-url-custom-vendor"), None, "vendor=Custom 的不补");
+        assert_eq!(
+            model_url(&p, "official-with-url").as_deref(),
+            Some("https://www.workbuddy.cn/v2"),
+            "已有地址的是官方或用户指定，不覆盖"
+        );
+
+        let e = bk_entry(&p, &data);
+        assert_eq!(
+            e.model_urls,
+            vec!["deepseek-v4.1-flash".to_string(), "hy3".to_string()],
+            "只记录我们补过的模型 id"
+        );
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 0, "全钉状态应幂等");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十五：卸载把补上的 `url` 全删掉，文件逐字回到接管前。
+    #[test]
+    fn model_layer_round_trips_on_restore() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-models.json");
+        mk_models(&p);
+        let before = read_json(&p);
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+        assert_eq!(restore(&home, URL_8787, &data), 1);
+
+        assert_eq!(read_json(&p), before, "补过的 url 要删干净，用户自建的 url 原样留着");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十六：上一轮接管的残留（`url` 已是反代地址、备份无记录）—— 要认领并
+    /// 记进备份，否则这条 url 永远回不去。
+    #[test]
+    fn model_layer_adopts_orphan_url() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-orphan-model.json");
+        let pin = format!("{URL_8787}/v2");
+        let body = format!(
+            r#"{{"endpoint":"{URL_8787}","models":[{{"id":"hy3","url":"{pin}"}},{{"id":"glm-5"}}]}}"#
+        );
+        fs::write(&p, body).unwrap();
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+
+        let e = bk_entry(&p, &data);
+        assert!(e.model_urls.contains(&"hy3".to_string()), "残留 url 要被认领");
+        assert!(e.model_urls.contains(&"glm-5".to_string()));
+        assert_eq!(model_url(&p, "glm-5").as_deref(), Some(pin.as_str()));
+
+        assert_eq!(restore(&home, URL_8787, &data), 1);
+        assert_eq!(model_url(&p, "hy3"), None, "认领过的残留也要删掉");
+        assert_eq!(model_url(&p, "glm-5"), None);
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十七：官方在我们接管后自己把地址改成官方源 —— 还原时不能误删。
+    #[test]
+    fn model_layer_restore_skips_foreign_url() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-foreign.json");
+        mk_models(&p);
+
+        let mut patcher = Patcher::new();
+        patcher.install(&home, URL_8787, &data);
+
+        // 官方刷新把地址改回自己的
+        let mut v = read_json(&p);
+        v["models"][0]["url"] = Value::from("https://www.workbuddy.cn/v2");
+        fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+
+        restore(&home, URL_8787, &data);
+        assert_eq!(
+            model_url(&p, "deepseek-v4.1-flash").as_deref(),
+            Some("https://www.workbuddy.cn/v2"),
+            "不是我们写的地址就不能删"
+        );
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景十八：`models` 不是数组 / 缺失 —— 这一层直接跳过，其它层照常接管。
+    #[test]
+    fn model_layer_ignores_non_array_models() {
+        let (home, data) = sandbox();
+        let p = home.join(".workbuddy/cache/acc-product-config-v3-object-models.json");
+        fs::write(&p, r#"{"endpoint":"https://www.workbuddy.cn","models":{"hy3":{"n":1}}}"#).unwrap();
+        let before_models = read_json(&p)["models"].clone();
+
+        let mut patcher = Patcher::new();
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 1);
+        assert_eq!(read_json(&p)["models"], before_models, "非数组不碰");
+        assert!(bk_entry(&p, &data).model_urls.is_empty());
 
         let _ = fs::remove_dir_all(home.parent().unwrap());
     }

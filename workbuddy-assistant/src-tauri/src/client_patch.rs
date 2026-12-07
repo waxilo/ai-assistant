@@ -1,0 +1,697 @@
+//! 客户端 harness 的地址解析补丁 —— 对话接管的**确定性**入口。
+//!
+//! # 为什么需要改客户端文件
+//!
+//! 5.12.3 的对话由客户端内置的 `@genie/agent-harness` 直接发 HTTP。它的基址解析
+//! （`cli/dist-server/<chunk>.cjs::resolveModelBaseURL`）优先级是：
+//!
+//! ```js
+//! modelConfigUrl（models[].url） > product.endpoint > env CODEBUDDY_BASE_URL > `${endpoint}/v2`
+//! ```
+//!
+//! 前四条都是「读一份磁盘上的配置」。而桌面端每次启动都会把
+//! `~/.workbuddy/cache/acc-product-config-v3-<pid>-*.json` 连写数次，agent 进程在
+//! 其中任意一次写入后**立刻读取并缓存**（`waitConfiguration()` 只解析一次）。我们
+//! 的 watcher 是事件驱动、毫秒级，但「同一进程里写完立刻读」这条时序根本抢不过
+//! ——2026-12-07 实测：patch 早于 `acc-read-input` 完成，请求仍打去
+//! `https://www.workbuddy.cn/v2/chat/completions`。**配置层是概率，不是保证。**
+//!
+//! 改函数返回值则是保证：不管配置里写的是什么、不管读取时序如何，官方 host 一律
+//! 在发请求前被换成反代地址。实测（2026-12-07 19:03）改完后首批请求即变成
+//! `http://127.0.0.1:8787/v2/chat/completions`，反代 `route_start` 正常选号。
+//!
+//! # 改什么、不改什么
+//!
+//! - 只在 `resolveModelBaseURL` 的函数体窗口内做两处包裹：
+//!   ① `if(x?.trim())return x;` → `return __wbLocalProxyHost(x);`
+//!   ② `let a=this.productManager.getEndpoint()||o;` → 外层包一层；
+//! - 只改写**官方主机**（`www.workbuddy.cn` / `copilot.tencent.com` / …）的地址，
+//!   路径原样保留；用户自建模型（如 `http://127.0.0.1:5680/openai/v1`）不含官方
+//!   host，天然不受影响；
+//! - 两处锚点各自必须**恰好命中一次**，否则一个字都不写（版本不兼容就如实报错，
+//!   绝不猜着改）。
+//!
+//! # 生命周期
+//!
+//! 客户端升级会整目录替换 `versions/<ver>/`，补丁必然失效 ⇒ 监督线程每轮心跳按
+//! 「版本目录 + 目标文件 mtime/size」检查，出现新版本或文件被换掉就自动重打。
+//! 备份写在目标同目录（`<file>.wb-orig`），升级时随目录一起消失，不留过期备份；
+//! 关闭接管时用它逐字还原。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+/// 补丁标记：文件里出现它就认为已打过补丁（幂等判据）。
+pub const MARKER: &str = "__wbLocalProxyHost";
+
+/// 反代基址变量名：端口可改，所以地址以变量形式烘进 helper，端口变化时只换这个值。
+const BASE_VAR: &str = "__wbProxyBase";
+
+/// 目标函数的定义锚点
+const DEF_ANCHOR: &str = "resolveModelBaseURL(";
+
+/// 在定义点之后多大的窗口里做改写（实测函数体 ~860 字节，留一倍余量）。
+const WINDOW: usize = 2000;
+
+/// 原件备份后缀：与目标同目录
+const BAK_SUFFIX: &str = ".wb-orig";
+
+/// 单次处理的结论
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// 本次写入（首次打补丁，或端口变化/文件被换后重建）
+    Patched,
+    /// 已是当前端口的补丁态，未动文件
+    Already,
+    /// 版本锚点不匹配 —— **未动文件**，只报原因
+    Incompatible(String),
+    /// 没找到客户端（未安装 / 非 Windows / 产物不在预期位置）
+    Missing,
+}
+
+impl Outcome {
+    /// 需要写进事件流的那一类（Already 是稳态，不刷屏）
+    pub fn is_notable(&self) -> bool {
+        !matches!(self, Outcome::Already | Outcome::Missing)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 源码改写（纯函数，全部可单测）
+// ---------------------------------------------------------------------------
+
+fn re_trim_return() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"if\(([A-Za-z0-9_$]+)\?\.trim\(\)\)return ([A-Za-z0-9_$]+);").unwrap()
+    })
+}
+
+fn re_endpoint() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"let ([A-Za-z0-9_$]+)=this\.productManager\.getEndpoint\(\)\|\|([A-Za-z0-9_$]+);")
+            .unwrap()
+    })
+}
+
+fn re_base_var() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r#"var __wbProxyBase="[^"]*";"#).unwrap())
+}
+
+/// 追加到文件末尾的纯函数。只认官方主机，其余原样返回。
+fn helper(base: &str) -> String {
+    format!(
+        r#"
+
+// ---- workbuddy-assistant: 对话流量接管（本地反代） ----
+// 只把官方主机的 baseURL 换成反代地址，路径原样保留；用户自建模型地址不受影响。
+var {BASE_VAR}="{base}";
+function {MARKER}(u){{
+  try{{
+    if(typeof u!=="string"||!u)return u;
+    var p="https:"+"//";
+    if(u.indexOf(p)!==0)return u;
+    var rest=u.slice(p.length),k=rest.indexOf("/");
+    var host=(k<0?rest:rest.slice(0,k)).toLowerCase();
+    var path=(k<0?"":rest.slice(k));
+    var hosts=["www.workbuddy.cn","workbuddy.cn","www.codebuddy.cn","copilot.tencent.com","staging.workbuddy.cn"];
+    if(hosts.indexOf(host)>=0)return {BASE_VAR}+path;
+    return u;
+  }}catch(e){{return u}}
+}}
+"#
+    )
+}
+
+/// 改写后的源码：`Err` = 版本不兼容（调用方一个字都不许写）。
+///
+/// `Ok(None)` = 已是当前端口的补丁态；`Ok(Some(..))` = 需要写盘的新内容。
+pub fn patch_source(src: &str, base: &str) -> Result<Option<String>, String> {
+    if src.contains(MARKER) {
+        return match re_base_var().find(src) {
+            // 端口没变：稳态
+            Some(m) if m.as_str() == format!(r#"var {BASE_VAR}="{base}";"#) => Ok(None),
+            // 端口变了（或换了入口）：只换烘进去的地址，函数体不用重打
+            Some(_) => Ok(Some(re_base_var().replace(src, format!(r#"var {BASE_VAR}="{base}";"#).as_str()).into_owned())),
+            // 认不出的旧补丁形态：交给调用方「有原件就先还原再重打」
+            None => Err(format!("已有 {MARKER} 但没有 {BASE_VAR}，无法就地改端口")),
+        };
+    }
+
+    let def = src
+        .find(DEF_ANCHOR)
+        .ok_or_else(|| format!("未找到 {DEF_ANCHOR}，该版本不是预期结构"))?;
+    let mut end = (def + WINDOW).min(src.len());
+    while end < src.len() && !src.is_char_boundary(end) {
+        end += 1;
+    }
+    let window = &src[def..end];
+
+    // ① `if(x?.trim())return x;` —— 变量名必须自洽（同一个标识符），且窗口内只许一处
+    let trims: Vec<(usize, usize, String)> = re_trim_return()
+        .captures_iter(window)
+        .filter(|c| c[1] == c[2])
+        .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end(), c[1].to_string()))
+        .collect();
+    if trims.len() != 1 {
+        return Err(format!("锚点① `if(?..trim())return` 命中 {} 次（期望 1 次）", trims.len()));
+    }
+    // ② `let a=this.productManager.getEndpoint()||o;`
+    let eps: Vec<(usize, usize, String, String)> = re_endpoint()
+        .captures_iter(window)
+        .map(|c| {
+            let m = c.get(0).unwrap();
+            (m.start(), m.end(), c[1].to_string(), c[2].to_string())
+        })
+        .collect();
+    if eps.len() != 1 {
+        return Err(format!("锚点② `getEndpoint()||` 命中 {} 次（期望 1 次）", eps.len()));
+    }
+
+    // 从后往前替换，前面的偏移才不会失效
+    let mut body = window.to_string();
+    let (es, ee, lhs, rhs) = eps[0].clone();
+    body.replace_range(
+        es..ee,
+        &format!("let {lhs}={MARKER}(this.productManager.getEndpoint()||{rhs});"),
+    );
+    let (ts, te, var) = trims[0].clone();
+    body.replace_range(ts..te, &format!("if({var}?.trim())return {MARKER}({var});"));
+
+    Ok(Some(format!("{}{}{}{}", &src[..def], body, &src[end..], helper(base))))
+}
+
+// ---------------------------------------------------------------------------
+// 落盘 / 还原
+// ---------------------------------------------------------------------------
+
+pub fn backup_of(file: &Path) -> PathBuf {
+    let mut name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    name.push_str(BAK_SUFFIX);
+    file.with_file_name(name)
+}
+
+/// 给一个目标文件打补丁（幂等）。
+///
+/// 原件备份只在**第一次**建（已存在绝不覆盖 —— 换端口重建时还原要用的就是最初那份原件）。
+pub fn patch_target(file: &Path, base: &str) -> Outcome {
+    let Ok(src) = fs::read_to_string(file) else {
+        return Outcome::Missing;
+    };
+    let bak = backup_of(file);
+
+    match patch_source(&src, base) {
+        Ok(None) => Outcome::Already,
+        Ok(Some(next)) => {
+            let _ = ensure_backup(file, &src);
+            write(file, &next)
+        }
+        // 认不出的旧补丁：有原件就先还原成原件，再按当前端口重打一次
+        Err(e) if src.contains(MARKER) => {
+            if !bak.exists() {
+                return Outcome::Incompatible(format!("{e}，且没有原件备份，不敢动"));
+            }
+            let Ok(orig) = fs::read_to_string(&bak) else {
+                return Outcome::Incompatible(format!("{e}，原件备份不可读"));
+            };
+            match patch_source(&orig, base) {
+                Ok(Some(next)) => write(file, &next),
+                Ok(None) => Outcome::Already,
+                Err(e2) => Outcome::Incompatible(e2),
+            }
+        }
+        Err(e) => Outcome::Incompatible(e),
+    }
+}
+
+fn ensure_backup(file: &Path, src: &str) -> bool {
+    let bak = backup_of(file);
+    if bak.exists() {
+        return true;
+    }
+    fs::write(&bak, src).is_ok()
+}
+
+fn write(file: &Path, content: &str) -> Outcome {
+    match web_write_atomic(file, content) {
+        Ok(()) => Outcome::Patched,
+        Err(e) => Outcome::Incompatible(format!("写入失败：{e}")),
+    }
+}
+
+fn web_write_atomic(file: &Path, content: &str) -> Result<(), String> {
+    crate::netfix::write_atomic(file, content).map_err(|e| e.to_string())
+}
+
+/// 还原：当前文件仍是补丁态才用备份盖回去；官方升级已换掉文件的话只清理备份。
+/// 返回是否真的还原了文件。
+pub fn restore_file(file: &Path) -> bool {
+    let bak = backup_of(file);
+    if !bak.exists() {
+        return false;
+    }
+    let patched_now = fs::read_to_string(file).map(|t| t.contains(MARKER)).unwrap_or(false);
+    let done = if patched_now {
+        match fs::read_to_string(&bak) {
+            Ok(orig) => web_write_atomic(file, &orig).is_ok(),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let _ = fs::remove_file(&bak);
+    done
+}
+
+// ---------------------------------------------------------------------------
+// 版本发现与守护
+// ---------------------------------------------------------------------------
+
+/// 客户端安装根：`%LOCALAPPDATA%\Programs\WorkBuddy\versions`
+pub fn default_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        dirs::data_local_dir().map(|d| d.join("Programs").join("WorkBuddy").join("versions"))
+    }
+    #[cfg(not(windows))]
+    {
+        // 客户端只有 Windows 版；macOS 上这个模块等于不启用
+        None
+    }
+}
+
+fn harness_dir(version_dir: &Path) -> PathBuf {
+    version_dir
+        .join("resources")
+        .join("app.asar.unpacked")
+        .join("node_modules")
+        .join("@genie")
+        .join("agent-harness")
+        .join("cli")
+        .join("dist-server")
+}
+
+/// 在 dist-server 里找带目标函数的那份 chunk。分块流式读，命中即停（目录 25MB）。
+fn find_harness(dir: &Path) -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "cjs"))
+        .collect();
+    // 大的更可能是主体包，先读大的能更早命中
+    cands.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
+    cands.into_iter().find(|p| contains_anchor(p))
+}
+
+fn contains_anchor(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let Ok(n) = f.read(&mut buf) else { return false };
+        if n == 0 {
+            return false;
+        }
+        let mut chunk = std::mem::take(&mut carry);
+        chunk.extend_from_slice(&buf[..n]);
+        if chunk.windows(DEF_ANCHOR.len()).any(|w| w == DEF_ANCHOR.as_bytes()) {
+            return true;
+        }
+        // 留一小段防跨块漏命中
+        let keep = DEF_ANCHOR.len() - 1;
+        carry = chunk[chunk.len().saturating_sub(keep)..].to_vec();
+    }
+}
+
+/// 版本目录 → (版本号, 目录)，按版本号降序（新版本优先处理，事件流里也先看到它）
+fn list_versions(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| cmp_version(&b.0, &a.0));
+    out
+}
+
+/// 数字分段比较（`5.12.3` > `5.9.0`；非数字段退化为字典序）
+fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> { s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect() };
+    let (pa, pb) = (parse(a), parse(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (*pa.get(i).unwrap_or(&0), *pb.get(i).unwrap_or(&0));
+        match x.cmp(&y) {
+            std::cmp::Ordering::Equal => {}
+            o => return o,
+        }
+    }
+    a.cmp(b)
+}
+
+fn file_stamp(file: &Path) -> Option<(SystemTime, u64)> {
+    fs::metadata(file)
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+}
+
+/// 「客户端层本轮已按哪个端口落定」—— 监督线程写、`wait_for_takeover` 读。
+///
+/// `stealth::status` 在端点写入那一刻就报 installed，而客户端补丁在同一轮里稍后才
+/// 写完；只等前者的调用方可能在补丁就位前重启客户端，客户端读到的是**上一个端口**的
+/// 地址（换端口场景）。这个信号把「客户端层也算就绪」并入等待条件。
+///
+/// 0 = 未接管（关闭接管 / 尚未跑过一轮），端口 0 本身非法，可作哨兵。
+static APPLIED_PORT: AtomicU32 = AtomicU32::new(0);
+
+pub fn mark_applied(port: u16) {
+    APPLIED_PORT.store(port as u32, Ordering::SeqCst);
+}
+
+pub fn mark_cleared() {
+    APPLIED_PORT.store(0, Ordering::SeqCst);
+}
+
+pub fn applied_port() -> u16 {
+    APPLIED_PORT.load(Ordering::SeqCst) as u16
+}
+
+/// 守护器：监督线程持有，按「版本 + 目标文件 mtime/size」决定要不要重打。
+///
+/// 稳态心跳只做目录列举 + 一次 stat，不做文件读取；只有出现新版本、或文件被换掉
+/// （重装同版本、客户端自修复）才重新读盘。
+pub struct ClientPatcher {
+    /// 版本号 → (目标文件, 上次处理时的时间戳)
+    seen: HashMap<String, (PathBuf, (SystemTime, u64))>,
+}
+
+impl Default for ClientPatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientPatcher {
+    pub fn new() -> Self {
+        Self { seen: HashMap::new() }
+    }
+
+    /// 用默认安装根跑一轮
+    pub fn sync(&mut self, base: &str) -> Vec<(String, Outcome)> {
+        match default_root() {
+            Some(root) => self.sync_root(&root, base),
+            None => Vec::new(),
+        }
+    }
+
+    /// 返回本轮「值得写事件流」的结论（Patched / Incompatible）。
+    pub fn sync_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
+        let mut out = Vec::new();
+        for (version, dir) in list_versions(root) {
+            if let Some((file, stamp)) = self.seen.get(&version) {
+                if file_stamp(file) == Some(*stamp) {
+                    continue;
+                }
+            }
+            let Some(file) = find_harness(&harness_dir(&dir)) else {
+                // 该版本里没有可改的产物（旧版客户端/未解包）：不记基线、不刷屏
+                continue;
+            };
+            let stamp = file_stamp(&file);
+            let outcome = patch_target(&file, base);
+            if let Some(s) = stamp {
+                self.seen.insert(version.clone(), (file.clone(), s));
+            }
+            if outcome.is_notable() {
+                out.push((version, outcome));
+            }
+        }
+        out
+    }
+
+    /// 把已经处理过的版本清单清空（换端口/关接管后用不到，留着防误判）
+    pub fn forget(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// 卸载时还原所有版本里的补丁（只动仍是补丁态的文件）。
+///
+/// 以**备份文件**为入口而不是重新扫 chunk：没有补丁的版本目录一次 read_dir 就结束，
+/// 不必为找锚点去流式读整份 25MB 的产物。关闭接管、客户端不存在时都是这条路径。
+pub fn restore_all() -> usize {
+    match default_root() {
+        Some(root) => restore_all_in(&root),
+        None => 0,
+    }
+}
+
+fn restore_all_in(root: &Path) -> usize {
+    let mut n = 0;
+    for (_, dir) in list_versions(root) {
+        let harness = harness_dir(&dir);
+        let Ok(rd) = fs::read_dir(&harness) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(name) = path.file_name().and_then(|f| f.to_str()) else { continue };
+            let Some(orig) = name.strip_suffix(BAK_SUFFIX) else { continue };
+            if restore_file(&harness.join(orig)) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 与 5.12.3 实测一致的函数形态（压缩后）
+    const SRC: &str = r#"class M{constructor(t){this.productManager=t}resolveModelBaseURL(e){let{envBaseURL:t,modelConfigUrl:r,productEndpoint:o,modelId:n,modelConfig:i,customEndpoint:s}=e;if(r?.trim())return r;let a=this.productManager.getEndpoint()||o;if(s&&(!a||a===s))return`${s}/v2`;if(t)return t;if(!a)throw new Error("no endpoint");return this.warn(a),`${a}/v2`}warn(e){return e}other(){return"https://www.workbuddy.cn"}}"#;
+
+    const URL_8787: &str = "http://127.0.0.1:8787";
+    const URL_8899: &str = "http://127.0.0.1:8899";
+
+    fn sandbox() -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "wb-client-patch-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// 造一个假的客户端版本目录，返回 (dist-server 目录, chunk 文件)
+    fn fake_version(root: &Path, ver: &str) -> (PathBuf, PathBuf) {
+        let dir = harness_dir(&root.join(ver));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("9835.cjs");
+        fs::write(&file, SRC).unwrap();
+        (dir, file)
+    }
+
+    // ---- 场景 1：两处锚点都被包裹，helper 落在末尾，其它字节不动 ----
+    #[test]
+    fn patch_source_wraps_both_anchors_and_keeps_other_bytes() {
+        let out = patch_source(SRC, URL_8787).unwrap().expect("首轮应产出新内容");
+        assert!(out.contains(r#"if(r?.trim())return __wbLocalProxyHost(r);"#));
+        assert!(out.contains(r#"let a=__wbLocalProxyHost(this.productManager.getEndpoint()||o);"#));
+        assert!(out.contains(r#"var __wbProxyBase="http://127.0.0.1:8787";"#));
+        // 原样保留：前缀（类定义到函数前）与函数尾、以及函数外的官方地址字面量
+        let def = SRC.find(DEF_ANCHOR).unwrap();
+        assert!(out.starts_with(&SRC[..def]), "定义点之前的字节必须完全一致");
+        assert!(out.contains(r#"other(){return"https://www.workbuddy.cn"}"#), "函数外的东西不许碰");
+        assert!(!out.contains("if(r?.trim())return r;"), "旧写法应已消失");
+    }
+
+    // ---- 场景 2：幂等（同端口再跑一次不产出）----
+    #[test]
+    fn patch_source_is_idempotent_for_same_port() {
+        let once = patch_source(SRC, URL_8787).unwrap().unwrap();
+        assert_eq!(patch_source(&once, URL_8787).unwrap(), None, "同端口不应再产出内容");
+    }
+
+    // ---- 场景 3：端口变化只换烘进去的地址 ----
+    #[test]
+    fn patch_source_rebakes_base_when_port_changes() {
+        let once = patch_source(SRC, URL_8787).unwrap().unwrap();
+        let twice = patch_source(&once, URL_8899).unwrap().expect("换端口应产出新内容");
+        assert!(twice.contains(r#"var __wbProxyBase="http://127.0.0.1:8899";"#));
+        assert!(!twice.contains("127.0.0.1:8787"));
+        // 函数体不重复包裹
+        assert_eq!(twice.matches("__wbLocalProxyHost(this.productManager").count(), 1);
+    }
+
+    // ---- 场景 4：锚点次数不对 ⇒ 拒绝改写 ----
+    #[test]
+    fn patch_source_rejects_ambiguous_or_missing_anchors() {
+        // ① 两次 trim-return（不同变量名也算两处）
+        let dup = SRC.replace("if(r?.trim())return r;", "if(r?.trim())return r;if(n?.trim())return n;");
+        let e = patch_source(&dup, URL_8787).unwrap_err();
+        assert!(e.contains("锚点①"), "{e}");
+
+        // ② 没有定义点
+        let e = patch_source("var x=1;", URL_8787).unwrap_err();
+        assert!(e.contains("resolveModelBaseURL"), "{e}");
+
+        // ③ 有定义点但没有 getEndpoint 锚点
+        let e = patch_source("function resolveModelBaseURL(e){return e}", URL_8787).unwrap_err();
+        assert!(e.contains("锚点②") || e.contains("锚点①"), "{e}");
+    }
+
+    // ---- 场景 5：落盘时建原件备份；已有备份绝不覆盖 ----
+    #[test]
+    fn patch_target_backs_up_once_and_never_overwrites() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+
+        assert_eq!(patch_target(&file, URL_8787), Outcome::Patched);
+        assert_eq!(fs::read_to_string(backup_of(&file)).unwrap(), SRC, "备份必须是原件");
+
+        // 再次打补丁（端口没变）= Already，文件内容不动
+        let before = fs::read_to_string(&file).unwrap();
+        assert_eq!(patch_target(&file, URL_8787), Outcome::Already);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+        // 端口变化：重建内容但备份仍是原件
+        assert_eq!(patch_target(&file, URL_8899), Outcome::Patched);
+        assert_eq!(fs::read_to_string(backup_of(&file)).unwrap(), SRC, "备份不能被我们的补丁覆盖");
+        assert!(fs::read_to_string(&file).unwrap().contains("127.0.0.1:8899"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 6：还原回原件并清掉备份 ----
+    #[test]
+    fn restore_file_puts_original_back() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+        patch_target(&file, URL_8787);
+        assert!(restore_file(&file));
+        assert_eq!(fs::read_to_string(&file).unwrap(), SRC, "必须逐字回到原件");
+        assert!(!backup_of(&file).exists(), "备份要一并清掉");
+        assert!(!restore_file(&file), "没有备份时再还原无事可做");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 7：官方升级已换掉文件 ⇒ 不覆盖，只清理备份 ----
+    #[test]
+    fn restore_file_leaves_officially_replaced_file_alone() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+        patch_target(&file, URL_8787);
+        let newer = SRC.replace("warn(e){return e}", "warn(e){return e}//new-build");
+        fs::write(&file, &newer).unwrap();
+
+        assert!(!restore_file(&file), "新版本文件不能被旧备份盖掉");
+        assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+        assert!(!backup_of(&file).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 8：认不出的旧补丁 + 有原件 ⇒ 先还原再按当前端口重打 ----
+    #[test]
+    fn unknown_marker_with_backup_is_rebuilt_from_original() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+        // 造一份「带标记但没有 base 变量」的旧形态（2026-12-07 手工补丁就是这样）
+        fs::write(backup_of(&file), SRC).unwrap();
+        let old = SRC.replace(
+            "if(r?.trim())return r;",
+            "if(r?.trim())return __wbLocalProxyHost(r);",
+        );
+        fs::write(&file, &old).unwrap();
+
+        assert_eq!(patch_target(&file, URL_8899), Outcome::Patched);
+        let now = fs::read_to_string(&file).unwrap();
+        assert!(now.contains(r#"var __wbProxyBase="http://127.0.0.1:8899";"#));
+        assert_eq!(fs::read_to_string(backup_of(&file)).unwrap(), SRC, "原件备份不许被覆盖");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 9：守护器只在新版本/文件被换时动手 ----
+    #[test]
+    fn sync_patches_new_version_once_and_skips_steady_state() {
+        let root = sandbox();
+        let (_, f1) = fake_version(&root, "5.12.3");
+        let mut p = ClientPatcher::new();
+
+        let first = p.sync_root(&root, URL_8787);
+        assert_eq!(first.len(), 1, "首轮应报一次 Patched");
+        assert_eq!(first[0].0, "5.12.3");
+        assert_eq!(first[0].1, Outcome::Patched);
+        assert!(fs::read_to_string(&f1).unwrap().contains(MARKER));
+
+        // 稳态：什么都不报
+        assert!(p.sync_root(&root, URL_8787).is_empty(), "稳态不应重复报事件");
+
+        // 出现新版本目录 ⇒ 自动给新版本打（旧版本不动）
+        let (_, f2) = fake_version(&root, "5.13.0");
+        let third = p.sync_root(&root, URL_8787);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].0, "5.13.0");
+        assert!(fs::read_to_string(&f2).unwrap().contains(MARKER));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 10：版本号按数字比较（5.9.0 < 5.12.3）----
+    #[test]
+    fn version_compare_is_numeric() {
+        assert_eq!(cmp_version("5.12.3", "5.9.0"), std::cmp::Ordering::Greater);
+        assert_eq!(cmp_version("5.12.3", "5.12.3"), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_version("5.12.10", "5.12.3"), std::cmp::Ordering::Greater);
+    }
+
+    // ---- 场景 11：目录里没有可改产物 ⇒ 静默跳过（不报 Missing 刷屏）----
+    #[test]
+    fn sync_skips_version_without_harness() {
+        let root = sandbox();
+        let dir = harness_dir(&root.join("5.12.3"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.cjs"), "var a=1;").unwrap();
+        let mut p = ClientPatcher::new();
+        assert!(p.sync_root(&root, URL_8787).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 12：整机还原按备份驱动，两个版本都回原件、备份清干净 ----
+    #[test]
+    fn restore_all_puts_every_version_back() {
+        let root = sandbox();
+        let (_, f1) = fake_version(&root, "5.12.3");
+        let (_, f2) = fake_version(&root, "5.13.0");
+        patch_target(&f1, URL_8787);
+        patch_target(&f2, URL_8899);
+        // 没有补丁的版本（无产物）：不参与、不报错
+        fs::create_dir_all(root.join("5.14.0")).unwrap();
+
+        assert_eq!(restore_all_in(&root), 2);
+        for f in [&f1, &f2] {
+            assert_eq!(fs::read_to_string(f).unwrap(), SRC, "必须逐字回到原件");
+            assert!(!backup_of(f).exists(), "备份要一并清掉");
+        }
+        // 再跑一次无事可做
+        assert_eq!(restore_all_in(&root), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

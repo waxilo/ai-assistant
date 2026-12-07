@@ -8,6 +8,8 @@ mod autoupdate;
 mod briefing;
 mod broker;
 mod checkin;
+// 客户端 harness 地址解析补丁：对话接管的确定性入口（见模块注释）
+mod client_patch;
 mod commands;
 mod http;
 mod ledger;

@@ -1119,7 +1119,13 @@ pub fn get_settings(app: AppHandle) -> Result<Settings, String> {
     Ok(accounts::load_settings(&data_dir(&app)))
 }
 
+/// Windows 上 WorkBuddy 的进程映像名（主进程与 Chromium 子进程同名）
+#[cfg(target_os = "windows")]
+const WORKBUDDY_IMAGE: &str = "WorkBuddy-app.exe";
+
+#[cfg(not(target_os = "windows"))]
 const WORKBUDDY_MAIN_PATTERN: &str = "^/Applications/WorkBuddy.app/Contents/MacOS/Electron$";
+#[cfg(not(target_os = "windows"))]
 const WORKBUDDY_CORE_PATTERN: &str = "^/Applications/WorkBuddy.app/Contents/MacOS/Electron($| )";
 
 /// 长驻 CLI host（对话真正跑在它里面）：argv 里带着 WorkBuddy 内置 CLI 的路径。
@@ -1131,9 +1137,22 @@ const WORKBUDDY_CORE_PATTERN: &str = "^/Applications/WorkBuddy.app/Contents/MacO
 /// - 接管开启期间启动的 host，在关闭接管后仍把请求发向已死的本地端口 →「服务异常」；
 /// - 接管关闭期间启动的 host，在开启接管并重启桌面端后依然直连上游 →「感觉没走代理」。
 /// 两者都只有把 host 进程杀掉、让桌面端重新 spawn 才能纠正。
+#[cfg(not(target_os = "windows"))]
 const WORKBUDDY_CLI_HOST_PATTERN: &str =
     "/Applications/WorkBuddy\\.app/Contents/Resources/app\\.asar\\.unpacked/cli/";
 
+/// Windows 上 tasklist / taskkill / powershell 都是控制台程序，GUI 进程直接 spawn
+/// 会闪黑框 —— 辅助进程一律从这里构造。
+#[cfg(target_os = "windows")]
+fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = std::process::Command::new(program);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+#[cfg(not(target_os = "windows"))]
 fn process_pids(pattern: &str) -> Vec<u32> {
     std::process::Command::new("pgrep")
         .args(["-f", pattern])
@@ -1149,11 +1168,29 @@ fn process_pids(pattern: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn process_matches(pattern: &str) -> bool {
     !process_pids(pattern).is_empty()
 }
 
+/// 客户端在不在跑。两个平台的判据都只认「主进程」这一层：
+/// Windows 按映像名（Chromium 子进程同名，一并算进「在跑」），macOS 按 bundle 路径。
+#[cfg(target_os = "windows")]
+fn workbuddy_running() -> bool {
+    hidden("tasklist")
+        .args(["/FI", "IMAGENAME eq WorkBuddy-app.exe", "/NH", "/FO", "CSV"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(WORKBUDDY_IMAGE))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn workbuddy_running() -> bool {
+    process_matches(WORKBUDDY_MAIN_PATTERN)
+}
+
 /// 等到匹配进程全部消失；超时返回 false（剩余进程数用于报错信息）
+#[cfg(not(target_os = "windows"))]
 fn wait_processes_gone(pattern: &str, deadline: std::time::Instant) -> usize {
     loop {
         let left = process_pids(pattern).len();
@@ -1164,6 +1201,7 @@ fn wait_processes_gone(pattern: &str, deadline: std::time::Instant) -> usize {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn kill_processes(pattern: &str) -> usize {
     let pids = process_pids(pattern);
     let n = pids.len();
@@ -1184,6 +1222,71 @@ fn kill_processes(pattern: &str) -> usize {
     n
 }
 
+#[cfg(target_os = "windows")]
+fn quit_workbuddy_and_wait() -> Result<usize, String> {
+    // **不加 /t**（与 trae 的实测定论一致）：Chromium 的 helper 收不到关闭消息，
+    // /t 会让 taskkill 卡在「一个或多个子进程仍在运行」上，反而一个都退不掉。
+    let out = hidden("taskkill")
+        .args(["/F", "/IM", WORKBUDDY_IMAGE])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("调用 taskkill 失败：{e}"))?;
+    // 退出码非 0 也可能是「本来就没在跑」：以进程表为准再判一次
+    if !out.status.success() && workbuddy_running() {
+        return Err(format!(
+            "系统拒绝了结束 WorkBuddy 的请求（taskkill 退出码 {:?}）",
+            out.status.code()
+        ));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while workbuddy_running() {
+        if std::time::Instant::now() >= deadline {
+            return Err("等待 WorkBuddy 退出超时；接管状态未改变。".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // 桌面端已退出，但长驻 CLI host（旧版客户端）会被孤儿化继续存活——必须显式收割，
+    // 否则它带着旧的环境变量继续服务对话，接管开关对它永远不生效。
+    Ok(kill_wb_cli_hosts())
+}
+
+/// 杀掉命令行里带客户端安装根 `cli/` 的 node 进程（旧版的长驻 CLI host）。
+/// 只认 node.exe 且排除 `resources\extensions\`（那些是常驻扩展服务，不是对话 host）。
+#[cfg(target_os = "windows")]
+fn kill_wb_cli_hosts() -> usize {
+    let script = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*app.asar.unpacked*cli*' -and $_.CommandLine -notlike '*\\\\resources\\\\extensions\\\\*' } | ForEach-Object { $_.ProcessId }";
+    let Ok(out) = hidden("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+        .collect();
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut cmd = hidden("taskkill");
+    cmd.arg("/F");
+    for pid in &pids {
+        cmd.args(["/PID", pid]);
+    }
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    pids.len()
+}
+
+#[cfg(not(target_os = "windows"))]
 fn quit_workbuddy_and_wait() -> Result<usize, String> {
     let quit = std::process::Command::new("osascript")
         .args(["-e", "tell application \"WorkBuddy\" to quit"])
@@ -1206,6 +1309,22 @@ fn quit_workbuddy_and_wait() -> Result<usize, String> {
     Ok(hosts_killed)
 }
 
+#[cfg(target_os = "windows")]
+fn open_workbuddy() -> Result<(), String> {
+    let launcher = dirs::data_local_dir()
+        .map(|d| d.join("Programs").join("WorkBuddy").join("WorkBuddy.exe"))
+        .ok_or_else(|| "无法定位 LOCALAPPDATA".to_string())?;
+    if !launcher.exists() {
+        return Err(format!("未找到 WorkBuddy 启动器：{}", launcher.display()));
+    }
+    // 只 spawn 不 wait：wait 会阻塞到客户端自己退出
+    hidden(launcher)
+        .spawn()
+        .map_err(|e| format!("启动 WorkBuddy 失败：{e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn open_workbuddy() -> Result<(), String> {
     let status = std::process::Command::new("open")
         .args(["-a", "WorkBuddy"])
@@ -1275,10 +1394,18 @@ fn rollback_note(result: std::io::Result<()>) -> String {
 }
 
 fn wait_for_takeover(home: &std::path::Path, dir: &std::path::Path, port: u16) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    // 客户端层已提到最前面（见 proxy::spawn），正常 1 秒内就绪；留 15 秒只兜
+    // 企业杀软/DLP 把一次文件读写拖到数秒的机器。超时才回滚。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let status = crate::stealth::status(home, dir);
-        if status.installed && status.alive && status.port == port {
+        // 端点写入比客户端补丁早：只等前者时，换端口后重启的客户端可能读到上一个
+        // 端口的地址。两条都就绪才算接管可用。
+        if status.installed
+            && status.alive
+            && status.port == port
+            && crate::client_patch::applied_port() == port
+        {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -1300,7 +1427,7 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
         return Ok(next);
     }
 
-    let was_running = process_matches(WORKBUDDY_MAIN_PATTERN);
+    let was_running = workbuddy_running();
     match (old.proxy_enabled, next.proxy_enabled) {
         (false, true) => {
             accounts::save_settings(&dir, &next).map_err(|e| e.to_string())?;
@@ -1310,8 +1437,11 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
                 // 而用户以为已经退回原样。所以这句文案必须跟着事实变。
                 let rb = rollback_note(accounts::save_settings(&dir, &old));
                 let _ = crate::stealth::uninstall(&home, &dir);
+                // 端口没真正接管成功，客户端也不能留在「指向反代」的形态
+                crate::proxy::restore_client_patch(&dir);
                 return Err(format!(
-                    "无法监听 127.0.0.1:{}，接管未开启。请检查端口是否被占用。{rb}",
+                    "接管未能在限定时间内就绪（监听 127.0.0.1:{} / 端点写入 / 客户端补丁任一层未完成），\
+                     请检查端口是否被占用或被安全软件拦截。{rb}",
                     next.proxy_port
                 ));
             }
@@ -1335,6 +1465,9 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
                 }
                 return Err(e.to_string());
             }
+            // 必须在开关落盘之后还原：监督线程看到「已关闭」才会停止心跳重打，
+            // 否则刚还原的 chunk 会被下一轮心跳（每 5s）按旧端口重新打回去。
+            crate::proxy::restore_client_patch(&dir);
             if was_running {
                 open_workbuddy()?;
             }
@@ -1411,7 +1544,7 @@ pub fn set_security_hooks(app: AppHandle, disabled: bool) -> Result<Settings, St
         return Ok(settings);
     }
 
-    let was_running = process_matches(WORKBUDDY_MAIN_PATTERN);
+    let was_running = workbuddy_running();
     if was_running {
         quit_workbuddy_and_wait()?;
     }
@@ -1863,6 +1996,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn cli_host_pattern_matches_host_and_not_ourselves() {
         let re = regex::Regex::new(WORKBUDDY_CLI_HOST_PATTERN).unwrap();
         // 长驻 CLI host 的典型 argv：node + WorkBuddy 内置 CLI 路径

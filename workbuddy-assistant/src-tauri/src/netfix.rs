@@ -701,6 +701,9 @@ fn restore_impl(home: &Path, data_dir: &Path, touch_launchd: bool) -> NetRestore
     steps.extend(clean_steps);
     if touch_launchd {
         steps.extend(clear_launchd());
+        // 客户端 chunk 补丁同样是落盘的：不还原，对话仍会被改写到已停的端口。
+        // 单测走 touch_launchd=false，不碰整机客户端安装目录。
+        crate::proxy::restore_client_patch(data_dir);
     }
 
     if steps.is_empty() {

@@ -433,6 +433,49 @@ fn pick_index(ids: &[String], infos: &[ledger::CreditFact]) -> Option<usize> {
     best.or(if ids.is_empty() { None } else { Some(0) })
 }
 
+/// 把客户端地址解析层的结论写进接管动态。`Already` / `Missing` 是稳态，不记录。
+fn report_client_patch(
+    dir: &std::path::Path,
+    url: &str,
+    results: Vec<(String, crate::client_patch::Outcome)>,
+) {
+    use crate::client_patch::Outcome;
+    for (version, outcome) in results {
+        match outcome {
+            Outcome::Patched => crate::stealth::journal_append(
+                dir,
+                "patch",
+                &format!(
+                    "客户端地址解析层：{version} 的对话基址已接管 → {url}（官方主机改走本地反代，用户自建模型不受影响）"
+                ),
+            ),
+            Outcome::Incompatible(why) => crate::stealth::journal_append(
+                dir,
+                "patch",
+                &format!(
+                    "客户端地址解析层：{version} 未改动（{why}）；配置层接管仍在，但对话不保证走反代"
+                ),
+            ),
+            Outcome::Already | Outcome::Missing => {}
+        }
+    }
+}
+
+/// 还原客户端文件并清掉「已接管端口」信号。关闭接管、监听失败、开关切换都走这里；
+/// 已还原过或未安装时无事可做（返回 0 不写事件）。
+pub(crate) fn restore_client_patch(dir: &std::path::Path) -> usize {
+    let n = crate::client_patch::restore_all();
+    crate::client_patch::mark_cleared();
+    if n > 0 {
+        crate::stealth::journal_append(
+            dir,
+            "uninstall",
+            &format!("客户端地址解析层已还原 {n} 个版本（对话恢复直连）"),
+        );
+    }
+    n
+}
+
 /// 监督线程：按设置启停 / 换端口重绑，并负责接管端点的装卸与心跳。
 ///
 /// 必须先成功监听，再安装端点。否则端口被占时会把 WorkBuddy 指向无人监听的地址。
@@ -452,6 +495,10 @@ pub fn spawn(app: tauri::AppHandle) {
         // 镜像同步器：CLI 的 EnvProductProvider（优先级 20000）读 ACC_PRODUCT_CONFIG_PATH
         // 指向的镜像文件 —— 桌面端自己设 env 时它被压掉，桌面端不设时它就是主通道
         let mut mirror = crate::product_patch::MirrorSyncer::new();
+        // 客户端地址解析补丁：配置层是「大概率赢」（桌面端启动时连写数次配置，agent
+        // 进程写完立刻读并缓存，watcher 抢不过），这层是「必然赢」。心跳按版本目录 +
+        // 文件 mtime/size 检查，客户端升级（换版本目录）或文件被换掉时自动重打。
+        let mut client = crate::client_patch::ClientPatcher::new();
         let mut watcher_spawned = false;
         loop {
             let Ok(dir) = commands::try_data_dir(&app) else {
@@ -467,6 +514,10 @@ pub fn spawn(app: tauri::AppHandle) {
                             eprintln!("[proxy] 摘除接管端点失败：{e}");
                         }
                     }
+                    // 客户端 chunk 是改写落盘的：不还原的话，反代已停但对话仍被打到
+                    // 死端口 —— 「关了接管还一直连接失败」就是这个形态。
+                    restore_client_patch(&dir);
+                    client.forget();
                     disabled_cleaned = true;
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -488,8 +539,15 @@ pub fn spawn(app: tauri::AppHandle) {
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
                     }
-                    // product 配置层全量接管（含换端口重绑后的重新覆盖）
+                    // 客户端地址解析层必须最先落定：它是「对话是否进反代」的决定性一层，
+                    // 也是 `wait_for_takeover` 的等待对象。product 配置层要扫几百个文件、
+                    // 镜像层两次 setx 各要 1~2 秒 —— 排在前面会让开关等超时后误判失败
+                    // 并整体回滚（2026-12-07 19:32 实测：8 秒窗口刚好被重活吃满）。
                     let url = stealth::url_for_port(port);
+                    report_client_patch(&dir, &url, client.sync(&url));
+                    crate::client_patch::mark_applied(port);
+
+                    // product 配置层全量接管（含换端口重绑后的重新覆盖）
                     let changed = patcher
                         .lock()
                         .expect("patcher 锁中毒")
@@ -513,16 +571,17 @@ pub fn spawn(app: tauri::AppHandle) {
                     // 镜像就位后装用户级 env（优先级 20000，压过官方 spill）；镜像源
                     // 不存在时不装 —— env 指向空文件是自找的读取失败
                     if let Some(src) = mirror.sync(&home, &url, &dir) {
-                        if let Err(e) = crate::product_patch::env_install(&crate::product_patch::mirror_path(&dir)) {
+                        if let Err(e) = crate::product_patch::env_install(&crate::product_patch::mirror_path(&dir), &url) {
                             eprintln!("[proxy] 镜像 env 安装失败（文件 patch 层仍在保底）：{e}");
                         }
                         stealth::journal_append(
                             &dir,
                             "mirror",
                             &format!(
-                                "镜像 env 重定向已就位：{} → {}（镜像源：{}）；env 由桌面端进程持有，若 WorkBuddy 客户端此刻已在运行，需重启客户端后生效",
+                                "配置层已接管：{} → {}，{} 已就位（镜像源：{}）；env 由桌面端进程持有，若 WorkBuddy 客户端此刻已在运行，需重启客户端后生效",
                                 crate::product_patch::ENV_PRODUCT_CONFIG_PATH,
                                 crate::product_patch::mirror_path(&dir).display(),
+                                crate::product_patch::ENV_PRODUCT_CONFIG_V3,
                                 src.display(),
                             ),
                         );
@@ -563,6 +622,9 @@ pub fn spawn(app: tauri::AppHandle) {
                             }
                             // 镜像静默跟随官方刷新（CLI 每次会话启动重读镜像，晚几秒无所谓）
                             mirror.sync(&home, &url, &dir);
+                            // 客户端 chunk 被官方升级/自修复换掉时自动重打；
+                            // 稳态只做目录列举 + stat，不读文件
+                            report_client_patch(&dir, &url, client.sync(&url));
                             last_beat = Instant::now();
                         }
                         match listener.accept() {
@@ -584,6 +646,9 @@ pub fn spawn(app: tauri::AppHandle) {
                             let _ = stealth::uninstall(&home, &dir);
                         }
                     }
+                    // 端口没监听成功就不能让客户端继续指着它（含上一轮残留的补丁）
+                    restore_client_patch(&dir);
+                    client.forget();
                     eprintln!("[proxy] 无法监听 127.0.0.1:{port}：{e}");
                     std::thread::sleep(Duration::from_secs(2));
                 }
@@ -1617,11 +1682,17 @@ async fn choose_account(
             // 该会话第一次走上代理，或被切到了新账号 —— 记一条「开始使用」事件
             // 不写会话号：那是给日志比对用的内部标识，界面没人看得懂，
             // 更糟的是它每条都不同 —— 同一个账号服务 N 个会话，会被看成一屏 N 件不同的事。
+            // 带上模型：一次对话里主模型和辅助模型可能选了不同账号，不带模型时
+            // 「×2 用了 shallow」回答不了「哪条请求用了它」。
+            let model_note = model
+                .filter(|m| !m.is_empty())
+                .map(|m| format!("模型 {m}，"))
+                .unwrap_or_default();
             stealth::journal_append(
                 dir,
                 "route_start",
                 &format!(
-                    "开始使用账号「{}」（当前扣费备选 {} 个）",
+                    "开始使用账号「{}」（{model_note}当前扣费备选 {} 个）",
                     account.name,
                     usable.len()
                 ),
