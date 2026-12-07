@@ -23,6 +23,27 @@
 //! 只认外部地址；来路是回环的，还原时删键（没有 endpoint ⇒ CLI 退回 env 覆盖，
 //! 行为正确）。
 
+//! # 镜像层（env 重定向，优先级 20000，压过官方 spill 的 19999）
+//!
+//! 5 秒心跳永远赢不了「官方刷回 → CLI 启动即读」的背靠背序列（16:15/16:27 两轮
+//! 实测：文件被纠偏回来了，流量却已直连）。所以不再和官方抢同一个文件，而是换
+//! 赛道：CLI 的 `EnvProductProvider`（优先级 ENV=20000）会读用户级环境变量
+//! `ACC_PRODUCT_CONFIG_PATH` 指向的文件并 merge 进配置 —— 桌面端把这个变量列在
+//! 会话 env 白名单里、从自己的 process.env 原样转发给每个 CLI 子进程。
+//!
+//! - install：把 cache 根下最新的 `acc-product-config-v3-*.json` 全文镜像到本应用
+//!   数据目录（顶层 `endpoint` 钉成反代地址），再 `setx` 用户级 env 指向镜像；
+//! - 心跳：镜像静默跟随官方刷新（晚几秒无所谓 —— CLI 每次会话启动重读镜像，
+//!   我们的文件才是权威，官方刷回影响不到它）；
+//! - uninstall/sweep：摘 env（setx 置空，桌面端对空串判 false 等效删除）+ 删镜像。
+//!
+//! env 与镜像文件都能活过助手进程死亡，所以 sweep 必须一并清理，否则就是
+//! 「CLI 还在读镜像里的回环端点而反代已不在」的断网残留。
+//!
+//! 镜像源只认 **cache 根**的 `acc-product-config-v3-*.json`（桌面端 config.fetch
+//! 写的全量配置）；spill/snapshots 是会话级局部覆写、`update-endpoint.json` 是
+//! 故障转移端点源，拿它们当镜像源会把 20000 优先级的配置换成残缺内容，一律排除。
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -63,9 +84,8 @@ fn save_backup(data_dir: &Path, backup: &Backup) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// 全部 patch 目标。目录不存在就跳过；`update-endpoint.json` 是网络故障转移的
-/// 端点源，同样带顶层 `endpoint`，一并纳入。
-fn scan_targets(home: &Path) -> Vec<PathBuf> {
+/// 三类目录里的 `acc-product-config-v3-*` 全量扫描（不含 `update-endpoint.json`）
+fn scan_prefixed(home: &Path) -> Vec<PathBuf> {
     let base = home.join(".workbuddy");
     let mut out = Vec::new();
     for dir in [
@@ -83,7 +103,16 @@ fn scan_targets(home: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out.push(base.join("cache").join("update-endpoint.json"));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 全部 patch 目标。目录不存在就跳过；`update-endpoint.json` 是网络故障转移的
+/// 端点源，同样带顶层 `endpoint`，一并纳入。
+fn scan_targets(home: &Path) -> Vec<PathBuf> {
+    let mut out = scan_prefixed(home);
+    out.push(home.join(".workbuddy").join("cache").join("update-endpoint.json"));
     out.sort();
     out.dedup();
     out
@@ -156,21 +185,21 @@ impl Patcher {
     }
 
     /// 全量接管（监督线程 install 时调用）：处理所有目标并建立基线。
-    /// 返回本轮实际改写的文件数。
-    pub fn install(&mut self, home: &Path, url: &str, data_dir: &Path) -> usize {
+    /// 返回本轮实际改写的文件清单（journal 点名用）。
+    pub fn install(&mut self, home: &Path, url: &str, data_dir: &Path) -> Vec<PathBuf> {
         self.run(home, url, data_dir, false)
     }
 
     /// 增量纠偏（每轮心跳调用）：只重处理 mtime/size 变化的文件。
-    /// 返回本轮实际改写的文件数。
-    pub fn enforce(&mut self, home: &Path, url: &str, data_dir: &Path) -> usize {
+    /// 返回本轮实际改写的文件清单（journal 点名用）。
+    pub fn enforce(&mut self, home: &Path, url: &str, data_dir: &Path) -> Vec<PathBuf> {
         self.run(home, url, data_dir, true)
     }
 
-    fn run(&mut self, home: &Path, url: &str, data_dir: &Path, incremental: bool) -> usize {
+    fn run(&mut self, home: &Path, url: &str, data_dir: &Path, incremental: bool) -> Vec<PathBuf> {
         let mut backup = load_backup(data_dir);
         let mut backup_dirty = false;
-        let mut changed = 0usize;
+        let mut changed: Vec<PathBuf> = Vec::new();
         let mut fresh: HashMap<PathBuf, (SystemTime, u64)> = HashMap::new();
 
         for path in scan_targets(home) {
@@ -192,7 +221,7 @@ impl Patcher {
                         backup_dirty = true;
                     }
                     backup.entries.insert(key, orig);
-                    changed += 1;
+                    changed.push(path.clone());
                     fresh.insert(path, stamp);
                 }
                 Ok(Some(None)) => {
@@ -257,6 +286,175 @@ pub fn restore(_home: &Path, url: &str, data_dir: &Path) -> usize {
     }
     let _ = fs::remove_file(backup_path(data_dir));
     restored
+}
+
+// ---------------------------------------------------------------------------
+// 镜像层（env 重定向）
+// ---------------------------------------------------------------------------
+
+/// 镜像文件名（落在本应用数据目录）
+const MIRROR_FILE: &str = "product-config-override.json";
+
+/// 用户级环境变量：CLI 的 `EnvProductProvider`（优先级 ENV=20000）读它指向的
+/// 文件并 merge 进配置，压过官方 spill（19999）与 settings endpoint（6005）。
+pub const ENV_PRODUCT_CONFIG_PATH: &str = "ACC_PRODUCT_CONFIG_PATH";
+
+pub fn mirror_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(MIRROR_FILE)
+}
+
+/// 镜像源：cache 根下 mtime 最新的 `acc-product-config-v3-*.json`。只认全量
+/// 配置（见模块注释），spill/snapshots/update-endpoint 一律不作源。
+fn newest_cache_config(home: &Path) -> Option<PathBuf> {
+    let cache = home.join(".workbuddy").join("cache");
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&cache) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(PRODUCT_PREFIX) || !name.ends_with(".json") {
+                continue;
+            }
+            let path = e.path();
+            if let Ok(m) = fs::metadata(&path) {
+                let mt = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if best.as_ref().map_or(true, |(t, _)| mt > *t) {
+                    best = Some((mt, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// 全文镜像 + 钉 endpoint。源非法（半份文件）时直接报错，调用方保留旧镜像 ——
+/// 宁可晚一轮，绝不把残缺配置推到 20000 优先级上。
+fn mirror_write(src: &Path, dst: &Path, url: &str) -> Result<(), String> {
+    let text = fs::read_to_string(src).map_err(|e| format!("读取 {src:?}：{e}"))?;
+    let mut v: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("{src:?} 不是合法 JSON（可能正在被写），本轮跳过"))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| format!("{src:?} 根不是 JSON 对象"))?;
+    // 接管开着 ⇒ endpoint 必须是反代地址；源里没有也要补上（镜像是我们说了算的层）
+    obj.insert("endpoint".into(), Value::String(url.to_string()));
+    let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    crate::netfix::write_atomic(dst, &format!("{out}\n")).map_err(|e| e.to_string())
+}
+
+/// 镜像同步器：监督线程持有，用 mtime/size 基线把例行心跳的成本压到「stat 一个
+/// 文件」。返回 `Some(源路径)` 表示本轮镜像更新了（首轮 install 与官方刷回后各
+/// 一次），例行无变化返回 None。
+pub struct MirrorSyncer {
+    seen: Option<(PathBuf, SystemTime, u64)>,
+}
+
+impl Default for MirrorSyncer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MirrorSyncer {
+    pub fn new() -> Self {
+        Self { seen: None }
+    }
+
+    pub fn sync(&mut self, home: &Path, url: &str, data_dir: &Path) -> Option<PathBuf> {
+        let src = newest_cache_config(home)?;
+        let stamp = match fs::metadata(&src) {
+            Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
+            Err(_) => return None,
+        };
+        if self.seen.as_ref() == Some(&(src.clone(), stamp.0, stamp.1)) {
+            return None;
+        }
+        match mirror_write(&src, &mirror_path(data_dir), url) {
+            Ok(()) => {
+                self.seen = Some((src.clone(), stamp.0, stamp.1));
+                Some(src)
+            }
+            Err(e) => {
+                // 不进基线：下一轮心跳源没变也会因 seen 缺失而重试
+                eprintln!("[product_patch] 镜像同步失败（保留旧镜像）：{e}");
+                None
+            }
+        }
+    }
+}
+
+/// 用户级 env 安装（Windows：`setx` 自带 WM_SETTINGCHANGE 广播；对已有值幂等）。
+/// env 链是增强、文件 patch 是保底，失败只记日志不阻断接管。
+#[cfg(windows)]
+pub fn env_install(mirror: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("setx")
+        .arg(ENV_PRODUCT_CONFIG_PATH)
+        .arg(mirror)
+        .output()
+        .map_err(|e| format!("setx 启动失败：{e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "setx 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// 用户级 env 清除。置空而非删键：setx 空串同样广播，且桌面端 `!!process.env[..]`
+/// 对空串判 false、CLI 侧 `if (S)` 亦 falsy，等效删除还少一次注册表操作。
+#[cfg(windows)]
+pub fn env_remove() -> Result<(), String> {
+    let out = std::process::Command::new("setx")
+        .arg(ENV_PRODUCT_CONFIG_PATH)
+        .arg("")
+        .output()
+        .map_err(|e| format!("setx 启动失败：{e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "setx 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn env_install(_mirror: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn env_remove() -> Result<(), String> {
+    Ok(())
+}
+
+/// 删镜像文件。返回删除前它是否存在（uninstall 动态据此决定要不要提一句）。
+pub fn mirror_remove(data_dir: &Path) -> bool {
+    fs::remove_file(mirror_path(data_dir)).is_ok()
+}
+
+/// journal 点名用：文件名列表，超过 3 个折叠成「a、b、c 等 N 个」。
+pub fn summarize_paths(paths: &[PathBuf]) -> String {
+    let names: Vec<String> = paths
+        .iter()
+        .take(3)
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    if paths.len() > 3 {
+        format!("{} 等 {} 个", names.join("、"), paths.len())
+    } else {
+        names.join("、")
+    }
 }
 
 #[cfg(test)]
@@ -326,7 +524,7 @@ mod tests {
 
         let mut patcher = Patcher::new();
         let n = patcher.install(&home, URL_8787, &data);
-        assert_eq!(n, 4, "四个带 endpoint 的目标都应被接管");
+        assert_eq!(n.len(), 4, "四个带 endpoint 的目标都应被接管");
 
         for p in &paths {
             assert_eq!(read_endpoint(p).as_deref(), Some(URL_8787), "应为反代地址：{p:?}");
@@ -347,7 +545,7 @@ mod tests {
 
         // 幂等：再装一轮（同 url）不改写任何文件
         let n2 = patcher.install(&home, URL_8787, &data);
-        assert_eq!(n2, 0, "已是目标值时不应重复改写");
+        assert_eq!(n2.len(), 0, "已是目标值时不应重复改写");
 
         let _ = fs::remove_dir_all(home.parent().unwrap());
     }
@@ -369,7 +567,6 @@ mod tests {
 
         let n = restore(&home, URL_8787, &data);
         assert_eq!(n, 3, "被第三方改过的文件不还原，其余 3 个还原");
-
         assert_eq!(read_endpoint(foreign).as_deref(), Some("https://my.own.gateway"), "他人改写的值不能被覆盖");
         for p in &paths[1..] {
             assert_eq!(read_endpoint(p).as_deref(), Some(OFFICIAL), "必须还原成官方原值：{p:?}");
@@ -422,7 +619,7 @@ mod tests {
         mk(&p, Some(URL_8787));
 
         let mut patcher = Patcher::new();
-        assert_eq!(patcher.install(&home, URL_8787, &data), 0, "已是目标值不算改写");
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 0, "已是目标值不算改写");
         let backup = load_backup(&data);
         assert_eq!(
             backup.entries.get(&norm_key(&p)),
@@ -449,7 +646,7 @@ mod tests {
         patcher.install(&home, URL_8787, &data);
 
         // 无变化的一轮：必须 0 改写（只 stat，不解析不改文件）
-        assert_eq!(patcher.enforce(&home, URL_8787, &data), 0);
+        assert_eq!(patcher.enforce(&home, URL_8787, &data).len(), 0);
 
         // 官方刷回：A 变成新的官方地址（长度不同，确保 size 变化可检测），
         // B 保持我们写入的值不动
@@ -459,7 +656,8 @@ mod tests {
         let untouched_before = fs::read_to_string(untouched).unwrap();
 
         let n = patcher.enforce(&home, URL_8787, &data);
-        assert_eq!(n, 1, "只有被刷回的那个文件需要重新接管");
+        assert_eq!(n.len(), 1, "只有被刷回的那个文件需要重新接管");
+        assert_eq!(n[0], *refreshed, "返回的清单应点名被刷回的文件");
 
         assert_eq!(read_endpoint(refreshed).as_deref(), Some(URL_8787), "刷回后应立即重新接管");
         assert_eq!(fs::read_to_string(untouched).unwrap(), untouched_before, "未变化的文件不应被重写");
@@ -484,11 +682,12 @@ mod tests {
         let (home, data) = sandbox();
         let mut patcher = Patcher::new();
         patcher.install(&home, URL_8787, &data);
-        assert_eq!(patcher.enforce(&home, URL_8787, &data), 0);
+        assert_eq!(patcher.enforce(&home, URL_8787, &data).len(), 0);
 
         let fresh = home.join(".workbuddy/cache/conversation-product-spill/acc-product-config-v3-new.json");
         mk(&fresh, Some(OFFICIAL));
-        assert_eq!(patcher.enforce(&home, URL_8787, &data), 1, "新落盘的 spill 文件要被增量轮接住");
+        let n = patcher.enforce(&home, URL_8787, &data);
+        assert_eq!(n.len(), 1, "新落盘的 spill 文件要被增量轮接住");
         assert_eq!(read_endpoint(&fresh).as_deref(), Some(URL_8787));
         let backup = load_backup(&data);
         assert_eq!(
@@ -508,10 +707,134 @@ mod tests {
         fs::write(&p, "{\"endpoint\": \"https://www.work").unwrap();
 
         let mut patcher = Patcher::new();
-        assert_eq!(patcher.install(&home, URL_8787, &data), 0);
+        assert_eq!(patcher.install(&home, URL_8787, &data).len(), 0);
         assert_eq!(fs::read_to_string(&p).unwrap(), "{\"endpoint\": \"https://www.work", "坏文件不能被改");
         assert!(!backup_path(&data).exists(), "没接管的文件不该进备份");
 
         let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    // -------------------------------------------------------------------------
+    // 镜像层（env 重定向）
+    // -------------------------------------------------------------------------
+
+    /// 把文件 mtime 设到固定的秒值，测试里才能稳定控制「谁更新」
+    fn set_mtime(path: &Path, secs: u64) {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// 场景四：镜像 = cache 根最新全量配置的全文拷贝 + endpoint 钉成反代地址；
+    /// spill/snapshots 里的文件即使更新也不许当源（20000 优先级上不能放残缺配置）；
+    /// 源无变化时零成本跳过；官方刷回后镜像跟随。
+    #[test]
+    fn mirror_copies_newest_cache_config_and_forces_endpoint() {
+        let (home, data) = sandbox();
+        let old = home.join(".workbuddy/cache/acc-product-config-v3-1-old.json");
+        let new = home.join(".workbuddy/cache/acc-product-config-v3-2-new.json");
+        mk(&old, Some(OFFICIAL));
+        mk(&new, Some("https://www.workbuddy.cn/newer"));
+        // 会话级局部覆写 + 快照 + 故障转移端点：mtime 都比 cache 根的新
+        let spill = home.join(".workbuddy/cache/conversation-product-spill/acc-product-config-v3-spill.json");
+        fs::create_dir_all(spill.parent().unwrap()).unwrap();
+        fs::write(&spill, "{\"endpoint\":\"https://spill.example\",\"only\":\"agent-partial\"}").unwrap();
+        let snap = home.join(".workbuddy/product-snapshots/acc-product-config-v3-snap.json");
+        fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        fs::write(&snap, "{\"endpoint\":\"https://snap.example\"}").unwrap();
+        let upd = home.join(".workbuddy/cache/update-endpoint.json");
+        fs::write(&upd, "{\"endpoint\":\"https://failover.example\"}").unwrap();
+        set_mtime(&old, 1000);
+        set_mtime(&new, 2000);
+        set_mtime(&spill, 3000);
+        set_mtime(&snap, 3000);
+        set_mtime(&upd, 3000);
+
+        let mut syncer = MirrorSyncer::new();
+        let src = syncer.sync(&home, URL_8787, &data).expect("首轮同步应产出源");
+        assert_eq!(src, new, "镜像源必须是 cache 根的全量配置，不能被 spill/snapshots/update-endpoint 抢走");
+
+        let mp = mirror_path(&data);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+        assert_eq!(v["endpoint"], Value::from(URL_8787), "镜像的 endpoint 必须钉成反代地址");
+        assert_eq!(v["applicationName"], Value::from("WorkBuddy"), "镜像必须是源的全量拷贝");
+        assert_eq!(v["agents"]["keep"], Value::from(true), "诱饵键不能丢");
+
+        // 幂等：源无变化 → 不重写（返回 None，mtime 也不动）
+        let before = fs::metadata(&mp).unwrap().modified().unwrap();
+        assert_eq!(syncer.sync(&home, URL_8787, &data), None, "源无变化时不应重写镜像");
+        assert_eq!(fs::metadata(&mp).unwrap().modified().unwrap(), before);
+
+        // 官方刷回：源更新 → 镜像跟随（endpoint 仍钉在反代）
+        mk(&new, Some("https://www.workbuddy.cn/refreshed"));
+        let src2 = syncer.sync(&home, URL_8787, &data).expect("官方刷回后应重新镜像");
+        assert_eq!(src2, new);
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+        assert_eq!(v2["endpoint"], Value::from(URL_8787), "镜像 endpoint 恒为反代地址");
+        assert_eq!(v2["applicationName"], Value::from("WorkBuddy"));
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景四补充：最新源是半份非法 JSON（正在被写）→ 本轮跳过、不出镜像，
+    /// 官方写完整后下一轮接住。宁可晚一轮，绝不把残缺配置推到 20000 优先级上。
+    #[test]
+    fn mirror_keeps_old_content_when_newest_source_is_broken() {
+        let (home, data) = sandbox();
+        let good = home.join(".workbuddy/cache/acc-product-config-v3-good.json");
+        let bad = home.join(".workbuddy/cache/acc-product-config-v3-bad.json");
+        mk(&good, Some(OFFICIAL));
+        fs::write(&bad, "{\"endpoint\": \"https://www.work").unwrap();
+        set_mtime(&good, 1000);
+        set_mtime(&bad, 2000);
+
+        let mut syncer = MirrorSyncer::new();
+        assert_eq!(syncer.sync(&home, URL_8787, &data), None, "最新源非法时应跳过本轮");
+        assert!(!mirror_path(&data).exists(), "坏源不能产半份镜像");
+
+        mk(&bad, Some("https://www.workbuddy.cn/fixed"));
+        let src = syncer.sync(&home, URL_8787, &data).expect("官方写完整后应接住");
+        assert_eq!(src, bad);
+        let v: Value = serde_json::from_str(&fs::read_to_string(mirror_path(&data)).unwrap()).unwrap();
+        assert_eq!(v["endpoint"], Value::from(URL_8787));
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景四补充：cache 根没有全量配置（全新机器）→ 不出镜像，env 也不该装
+    /// （监督线程以 sync 返回 None 为准不装 env），文件 patch 层照常保底。
+    #[test]
+    fn mirror_skips_when_no_cache_config_exists() {
+        let (home, data) = sandbox();
+        let mut syncer = MirrorSyncer::new();
+        assert_eq!(syncer.sync(&home, URL_8787, &data), None);
+        assert!(!mirror_path(&data).exists());
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 场景四补充：镜像删除要真删，且二次删除无害。
+    #[test]
+    fn mirror_remove_deletes_file() {
+        let (home, data) = sandbox();
+        let mp = mirror_path(&data);
+        fs::write(&mp, "{}").unwrap();
+        assert!(mirror_remove(&data), "存在时应返回 true");
+        assert!(!mp.exists());
+        assert!(!mirror_remove(&data), "不存在时返回 false，不报错");
+
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// journal 点名折叠：≤3 个全列，>3 个折叠成「… 等 N 个」。
+    #[test]
+    fn summarize_paths_folds_long_lists() {
+        let mkp = |n: &str| PathBuf::from(n);
+        assert_eq!(summarize_paths(&[mkp("a.json")]), "a.json");
+        assert_eq!(summarize_paths(&[mkp("a.json"), mkp("b.json"), mkp("c.json")]), "a.json、b.json、c.json");
+        assert_eq!(
+            summarize_paths(&[mkp("a.json"), mkp("b.json"), mkp("c.json"), mkp("d.json")]),
+            "a.json、b.json、c.json 等 4 个"
+        );
     }
 }

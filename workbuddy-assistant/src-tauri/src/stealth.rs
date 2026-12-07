@@ -359,6 +359,14 @@ pub fn uninstall_with_note(home: &Path, data_dir: &Path, note: Option<&str>) -> 
         .unwrap_or_else(|| url_for_port(crate::accounts::load_settings(data_dir).proxy_port));
     let restored = crate::product_patch::restore(home, &product_url, data_dir);
 
+    // 镜像 env 层一并清除：用户级 env 与镜像文件都能活过助手进程死亡，不清理的话
+    // CLI 还在读镜像里的回环端点而反代已不在 —— 比「断网残留」更隐蔽的形态。
+    let had_mirror = crate::product_patch::mirror_path(data_dir).exists();
+    if let Err(e) = crate::product_patch::env_remove() {
+        eprintln!("[stealth] 镜像 env 清除失败：{e}");
+    }
+    crate::product_patch::mirror_remove(data_dir);
+
     if !path.exists() {
         let _ = fs::remove_file(lease_path(data_dir));
         return Ok(());
@@ -390,6 +398,9 @@ pub fn uninstall_with_note(home: &Path, data_dir: &Path, note: Option<&str>) -> 
         if restored > 0 {
             detail.push_str(&format!("；product 配置层的 endpoint 已还原 {restored} 个文件"));
         }
+        if had_mirror {
+            detail.push_str("；product 配置镜像与 env 重定向已清除");
+        }
         journal_append(data_dir, "uninstall", &detail);
     }
     let _ = fs::remove_file(lease_path(data_dir));
@@ -407,8 +418,14 @@ pub fn sweep(home: &Path, data_dir: &Path) {
         if current_endpoint(home).as_deref() == Some(url_for_port(port).as_str()) {
             let _ = set_endpoint(&target_config(home), None);
         }
-        // product 配置层同样可能有上轮崩溃留下的回环 endpoint，一并还原
+        // product 配置层同样可能有上轮崩溃留下的回环 endpoint，一并还原；
+        // 镜像 env 层同理 —— env 是用户级、镜像落在本应用数据目录，都能活过
+        // 进程死亡，不清就是「CLI 还在读镜像里的回环端点」的断网残留
         crate::product_patch::restore(home, &url_for_port(port), data_dir);
+        if let Err(e) = crate::product_patch::env_remove() {
+            eprintln!("[stealth] sweep 清除镜像 env 失败：{e}");
+        }
+        crate::product_patch::mirror_remove(data_dir);
         return;
     };
     if !is_alive(&lease) {

@@ -447,6 +447,10 @@ pub fn spawn(app: tauri::AppHandle) {
         // product 配置层纠偏器：官方 config.fetch 会把带 endpoint 的 product 配置
         // 刷回官方地址（该字段压过 env 覆盖，是对话绕过接管的根因），心跳时增量再接管
         let mut patcher = crate::product_patch::Patcher::new();
+        // 镜像同步器：CLI 的 EnvProductProvider（优先级 20000）读 ACC_PRODUCT_CONFIG_PATH
+        // 指向的镜像文件，压过官方 spill（19999）—— 5 秒心跳赢不了「官方刷回 → CLI
+        // 启动即读」的竞速，env 重定向让 CLI 根本不读官方那层
+        let mut mirror = crate::product_patch::MirrorSyncer::new();
         loop {
             let Ok(dir) = commands::try_data_dir(&app) else {
                 std::thread::sleep(Duration::from_secs(2));
@@ -484,12 +488,33 @@ pub fn spawn(app: tauri::AppHandle) {
                     }
                     // product 配置层全量接管（含换端口重绑后的重新覆盖）
                     let url = stealth::url_for_port(port);
-                    let n = patcher.install(&home, &url, &dir);
-                    if n > 0 {
+                    let changed = patcher.install(&home, &url, &dir);
+                    if !changed.is_empty() {
                         stealth::journal_append(
                             &dir,
                             "patch",
-                            &format!("product 配置层的 endpoint 已接管 {n} 个文件（新版 CLI 的这层优先级高于 env 覆盖）"),
+                            &format!(
+                                "product 配置层的 endpoint 已接管 {} 个文件（{}）（新版 CLI 的这层优先级高于 env 覆盖）",
+                                changed.len(),
+                                crate::product_patch::summarize_paths(&changed),
+                            ),
+                        );
+                    }
+                    // 镜像就位后装用户级 env（优先级 20000，压过官方 spill）；镜像源
+                    // 不存在时不装 —— env 指向空文件是自找的读取失败
+                    if let Some(src) = mirror.sync(&home, &url, &dir) {
+                        if let Err(e) = crate::product_patch::env_install(&crate::product_patch::mirror_path(&dir)) {
+                            eprintln!("[proxy] 镜像 env 安装失败（文件 patch 层仍在保底）：{e}");
+                        }
+                        stealth::journal_append(
+                            &dir,
+                            "mirror",
+                            &format!(
+                                "镜像 env 重定向已就位：{} → {}（镜像源：{}）；env 由桌面端进程持有，若 WorkBuddy 客户端此刻已在运行，需重启客户端后生效",
+                                crate::product_patch::ENV_PRODUCT_CONFIG_PATH,
+                                crate::product_patch::mirror_path(&dir).display(),
+                                src.display(),
+                            ),
                         );
                     }
                     installed_port = Some(port);
@@ -511,14 +536,20 @@ pub fn spawn(app: tauri::AppHandle) {
                             stealth::heartbeat(&dir, port);
                             // 官方刷回 / 新 spill 文件 → 增量再接管
                             let url = stealth::url_for_port(port);
-                            let n = patcher.enforce(&home, &url, &dir);
-                            if n > 0 {
+                            let changed = patcher.enforce(&home, &url, &dir);
+                            if !changed.is_empty() {
                                 stealth::journal_append(
                                     &dir,
                                     "patch",
-                                    &format!("官方 product 配置刷回，已重新接管 {n} 个文件的 endpoint"),
+                                    &format!(
+                                        "官方 product 配置刷回，已重新接管 {} 个文件的 endpoint（{}）",
+                                        changed.len(),
+                                        crate::product_patch::summarize_paths(&changed),
+                                    ),
                                 );
                             }
+                            // 镜像静默跟随官方刷新（CLI 每次会话启动重读镜像，晚几秒无所谓）
+                            mirror.sync(&home, &url, &dir);
                             last_beat = Instant::now();
                         }
                         match listener.accept() {
