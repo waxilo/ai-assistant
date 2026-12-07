@@ -216,7 +216,7 @@ pub fn heartbeat(data_dir: &Path, port: u16) {
 }
 
 /// 这个值是不是**当前这个端口**的接管端点
-fn url_for_port(port: u16) -> String {
+pub fn url_for_port(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
@@ -349,6 +349,16 @@ pub fn uninstall(home: &Path, data_dir: &Path) -> Result<(), String> {
 pub fn uninstall_with_note(home: &Path, data_dir: &Path, note: Option<&str>) -> Result<(), String> {
     let lease = load_lease(data_dir);
     let path = target_config(home);
+
+    // product 配置层的端点与新版 CLI 的接洽点：服务端下发的 product 配置自带
+    // `endpoint` 且优先级压过 env 覆盖，卸载必须把这层一并还原，否则即使摘了
+    // env，CLI 仍会直连官方（表现为「关了接管却回不去」或残留回环地址）。
+    let product_url = lease
+        .as_ref()
+        .map(|l| l.url.clone())
+        .unwrap_or_else(|| url_for_port(crate::accounts::load_settings(data_dir).proxy_port));
+    let restored = crate::product_patch::restore(home, &product_url, data_dir);
+
     if !path.exists() {
         let _ = fs::remove_file(lease_path(data_dir));
         return Ok(());
@@ -373,10 +383,13 @@ pub fn uninstall_with_note(home: &Path, data_dir: &Path, note: Option<&str>) -> 
         _ => {}
     }
     if changed {
-        let detail = match note {
+        let mut detail = match note {
             Some(n) => format!("接管已关闭：端点已从 WorkBuddy 配置摘除，WorkBuddy 恢复直连；{n}"),
             None => "接管已关闭：端点已从 WorkBuddy 配置摘除，WorkBuddy 恢复直连".to_string(),
         };
+        if restored > 0 {
+            detail.push_str(&format!("；product 配置层的 endpoint 已还原 {restored} 个文件"));
+        }
         journal_append(data_dir, "uninstall", &detail);
     }
     let _ = fs::remove_file(lease_path(data_dir));
@@ -394,6 +407,8 @@ pub fn sweep(home: &Path, data_dir: &Path) {
         if current_endpoint(home).as_deref() == Some(url_for_port(port).as_str()) {
             let _ = set_endpoint(&target_config(home), None);
         }
+        // product 配置层同样可能有上轮崩溃留下的回环 endpoint，一并还原
+        crate::product_patch::restore(home, &url_for_port(port), data_dir);
         return;
     };
     if !is_alive(&lease) {

@@ -15,6 +15,7 @@ mod logs;
 mod netfix;
 mod notify;
 mod oauth;
+mod product_patch;
 mod proxy;
 mod refresh;
 mod rng;

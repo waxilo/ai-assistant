@@ -444,6 +444,9 @@ pub fn spawn(app: tauri::AppHandle) {
 
         let mut installed_port: Option<u16> = None;
         let mut disabled_cleaned = false;
+        // product 配置层纠偏器：官方 config.fetch 会把带 endpoint 的 product 配置
+        // 刷回官方地址（该字段压过 env 覆盖，是对话绕过接管的根因），心跳时增量再接管
+        let mut patcher = crate::product_patch::Patcher::new();
         loop {
             let Ok(dir) = commands::try_data_dir(&app) else {
                 std::thread::sleep(Duration::from_secs(2));
@@ -479,6 +482,16 @@ pub fn spawn(app: tauri::AppHandle) {
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
                     }
+                    // product 配置层全量接管（含换端口重绑后的重新覆盖）
+                    let url = stealth::url_for_port(port);
+                    let n = patcher.install(&home, &url, &dir);
+                    if n > 0 {
+                        stealth::journal_append(
+                            &dir,
+                            "patch",
+                            &format!("product 配置层的 endpoint 已接管 {n} 个文件（新版 CLI 的这层优先级高于 env 覆盖）"),
+                        );
+                    }
                     installed_port = Some(port);
                     crate::tray::set_takeover_active(&app, true, port);
                     // 监听必须非阻塞，才能在 accept 之余顺带轮询配置；
@@ -496,6 +509,16 @@ pub fn spawn(app: tauri::AppHandle) {
                         }
                         if last_beat.elapsed() >= stealth::HEARTBEAT_INTERVAL {
                             stealth::heartbeat(&dir, port);
+                            // 官方刷回 / 新 spill 文件 → 增量再接管
+                            let url = stealth::url_for_port(port);
+                            let n = patcher.enforce(&home, &url, &dir);
+                            if n > 0 {
+                                stealth::journal_append(
+                                    &dir,
+                                    "patch",
+                                    &format!("官方 product 配置刷回，已重新接管 {n} 个文件的 endpoint"),
+                                );
+                            }
                             last_beat = Instant::now();
                         }
                         match listener.accept() {
