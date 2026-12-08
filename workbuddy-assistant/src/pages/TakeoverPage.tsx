@@ -11,6 +11,7 @@ import {
   applySettings,
   takeoverEvents,
   clearTakeoverEvents,
+  exportDiagnostics,
   saveSettings,
   setSecurityHooks,
   externalHooks,
@@ -25,6 +26,7 @@ import {
   IconBolt,
   IconChevron,
   IconCircleCheck,
+  IconDownload,
   IconRefresh,
   IconShield,
   IconTrash,
@@ -124,6 +126,8 @@ export function TakeoverPage({
   const [err, setErr] = useState("");
   // 接管动态手动刷新：独立于 15s 自动轮询，点按即重拉状态与事件流
   const [feedBusy, setFeedBusy] = useState(false);
+  // 诊断日志导出（写到桌面，返回路径后 toast 提示）
+  const [diagBusy, setDiagBusy] = useState(false);
   // 限流切换模型弹窗（草稿制：打开复制当前值，点「保存」才落库生效）
   const [mdlOpen, setMdlOpen] = useState(false);
   const [mdlDraft, setMdlDraft] = useState<string[] | null>(null);
@@ -241,6 +245,19 @@ export function TakeoverPage({
       setEvents([]);
     } catch (e) {
       onToast({ kind: "err", text: "清空失败：" + String(e) });
+    }
+  };
+
+  /** 导出诊断日志到桌面：给远程排查用（含安装根探测、接管状态、动态与日志，已抹票） */
+  const doExportDiagnostics = async () => {
+    setDiagBusy(true);
+    try {
+      const path = await exportDiagnostics();
+      onToast({ kind: "ok", text: `诊断日志已导出到桌面：${path.split("\\").pop() ?? path}` });
+    } catch (e) {
+      onToast({ kind: "err", text: "导出失败：" + String(e) });
+    } finally {
+      setDiagBusy(false);
     }
   };
 
@@ -657,6 +674,14 @@ export function TakeoverPage({
         <div className="card-head">
           <h3>接管动态</h3>
           <span className="spacer" />
+          <button
+            className="icon-btn"
+            disabled={diagBusy}
+            title="导出诊断日志到桌面（安装根探测 / 接管状态 / 动态与日志，已脱敏）"
+            onClick={() => void doExportDiagnostics()}
+          >
+            <IconDownload size={15} className={diagBusy ? "spin" : ""} />
+          </button>
           <button
             className="icon-btn"
             disabled={feedBusy}

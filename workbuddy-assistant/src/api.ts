@@ -165,6 +165,14 @@ export const setAutostart = (enabled: boolean) =>
 
 export const appVersion = () => invoke<string>("app_version");
 
+/**
+ * 导出诊断日志到桌面（返回文件绝对路径）。
+ * 含：助手/系统信息、设置摘要（无凭证）、账号数量（只给个数）、
+ * 客户端安装根探测结果与已装版本、接管状态、接管动态（截最后 2000 行）、应用日志。
+ * 全文已抹掉 JWT 形态的字符串。
+ */
+export const exportDiagnostics = () => invoke<string>("export_diagnostics");
+
 export const getLogs = () => invoke<LogEntry[]>("get_logs");
 
 /** 清空全部日志（应用日志 + 接管动态），不可恢复 */

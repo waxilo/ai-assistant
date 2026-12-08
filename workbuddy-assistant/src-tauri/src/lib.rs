@@ -12,6 +12,7 @@ mod checkin;
 mod client_patch;
 mod commands;
 mod http;
+mod install;
 mod ledger;
 mod logs;
 mod netfix;
@@ -154,6 +155,7 @@ pub fn run() {
             // 开启简报：清历史 + 采一次样**只对齐基线**（断档期增量不记）
             commands::credit_briefing_enable,
             commands::app_version,
+            commands::export_diagnostics,
             // 网络急救：扫出「调试残留的全局服务端点」并一键清除（含关闭本地反代）
             netfix::net_diagnose,
             netfix::net_restore,

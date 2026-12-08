@@ -272,19 +272,12 @@ pub fn restore_file(file: &Path) -> bool {
 // ---------------------------------------------------------------------------
 // 版本发现与守护
 // ---------------------------------------------------------------------------
-
-/// 客户端安装根：`%LOCALAPPDATA%\Programs\WorkBuddy\versions`
-pub fn default_root() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        dirs::data_local_dir().map(|d| d.join("Programs").join("WorkBuddy").join("versions"))
-    }
-    #[cfg(not(windows))]
-    {
-        // 客户端只有 Windows 版；macOS 上这个模块等于不启用
-        None
-    }
-}
+//
+// 安装根的发现已统一收进 [`crate::install`]（运行进程路径 > 文件系统 > 注册表）。
+// 此前这里写死 `%LOCALAPPDATA%\Programs\WorkBuddy\versions`：客户端装在别的机器
+// 位置时 `list_versions` 读不到目录、静默返回空 —— 地址解析层空转、接管动态却
+// 全绿，「对话不走反代」没有任何线索（2026-12-08 别人机器实测）。缺失现在会写
+// 接管动态事件。
 
 fn harness_dir(version_dir: &Path) -> PathBuf {
     version_dir
@@ -393,6 +386,8 @@ pub fn applied_port() -> u16 {
 pub struct ClientPatcher {
     /// 版本号 → (目标文件, 上次处理时的时间戳)
     seen: HashMap<String, (PathBuf, (SystemTime, u64))>,
+    /// 「安装根缺失」事件是否已写过（心跳 5s 一轮，不能刷屏；forget 时复位）
+    root_missing_logged: bool,
 }
 
 impl Default for ClientPatcher {
@@ -403,14 +398,33 @@ impl Default for ClientPatcher {
 
 impl ClientPatcher {
     pub fn new() -> Self {
-        Self { seen: HashMap::new() }
+        Self { seen: HashMap::new(), root_missing_logged: false }
     }
 
-    /// 用默认安装根跑一轮
-    pub fn sync(&mut self, base: &str) -> Vec<(String, Outcome)> {
-        match default_root() {
-            Some(root) => self.sync_root(&root, base),
-            None => Vec::new(),
+    /// 用通用发现的安装根跑一轮；找不到安装根时写一条接管动态事件
+    /// （只写一次，直到 [`Self::forget`] 复位）—— 这一层的缺失在旧代码里
+    /// 是完全静默的，「接管全绿但对话不走反代」就是它（2026-12-08）。
+    pub fn sync(&mut self, base: &str, dir: &std::path::Path) -> Vec<(String, Outcome)> {
+        match crate::install::install_root() {
+            Some(root) => {
+                self.root_missing_logged = false;
+                self.sync_root(&root, base)
+            }
+            None => {
+                if !self.root_missing_logged {
+                    self.root_missing_logged = true;
+                    crate::stealth::journal_append(
+                        dir,
+                        "patch",
+                        &format!(
+                            "客户端地址解析层：未找到客户端安装根（{}）\
+                             —— 对话不会走反代，请先启动一次 WorkBuddy 客户端再开关一次接管。",
+                            crate::install::NOT_FOUND_HINT
+                        ),
+                    );
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -442,6 +456,7 @@ impl ClientPatcher {
     /// 把已经处理过的版本清单清空（换端口/关接管后用不到，留着防误判）
     pub fn forget(&mut self) {
         self.seen.clear();
+        self.root_missing_logged = false;
     }
 }
 
@@ -450,7 +465,7 @@ impl ClientPatcher {
 /// 以**备份文件**为入口而不是重新扫 chunk：没有补丁的版本目录一次 read_dir 就结束，
 /// 不必为找锚点去流式读整份 25MB 的产物。关闭接管、客户端不存在时都是这条路径。
 pub fn restore_all() -> usize {
-    match default_root() {
+    match crate::install::install_root() {
         Some(root) => restore_all_in(&root),
         None => 0,
     }

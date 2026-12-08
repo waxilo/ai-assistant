@@ -544,7 +544,7 @@ pub fn spawn(app: tauri::AppHandle) {
                     // 镜像层两次 setx 各要 1~2 秒 —— 排在前面会让开关等超时后误判失败
                     // 并整体回滚（2026-12-07 19:32 实测：8 秒窗口刚好被重活吃满）。
                     let url = stealth::url_for_port(port);
-                    report_client_patch(&dir, &url, client.sync(&url));
+                    report_client_patch(&dir, &url, client.sync(&url, &dir));
                     crate::client_patch::mark_applied(port);
 
                     // product 配置层全量接管（含换端口重绑后的重新覆盖）
@@ -624,7 +624,7 @@ pub fn spawn(app: tauri::AppHandle) {
                             mirror.sync(&home, &url, &dir);
                             // 客户端 chunk 被官方升级/自修复换掉时自动重打；
                             // 稳态只做目录列举 + stat，不读文件
-                            report_client_patch(&dir, &url, client.sync(&url));
+                            report_client_patch(&dir, &url, client.sync(&url, &dir));
                             last_beat = Instant::now();
                         }
                         match listener.accept() {
