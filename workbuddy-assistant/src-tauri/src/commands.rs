@@ -1224,6 +1224,9 @@ fn kill_processes(pattern: &str) -> usize {
 
 #[cfg(target_os = "windows")]
 fn quit_workbuddy_and_wait() -> Result<usize, String> {
+    // 退出前先把「真实 exe 装在哪」抓下来 —— 重开时不再依赖写死的安装路径
+    // （别人的机器上客户端可能不在 %LOCALAPPDATA%\Programs\WorkBuddy）。
+    capture_running_exe();
     // **不加 /t**（与 trae 的实测定论一致）：Chromium 的 helper 收不到关闭消息，
     // /t 会让 taskkill 卡在「一个或多个子进程仍在运行」上，反而一个都退不掉。
     let out = hidden("taskkill")
@@ -1309,14 +1312,153 @@ fn quit_workbuddy_and_wait() -> Result<usize, String> {
     Ok(hosts_killed)
 }
 
+/// 客户端启动器发现：最后一条「进程还活着时抓到的真实 exe 路径」。
+/// 抓取时机在 [`quit_workbuddy_and_wait`] 开头 —— 那是所有重启流程的必经漏斗，
+/// 且进程必然还在（taskkill 之前）；进程死后 WMI/Get-Process 就查不到了。
+#[cfg(target_os = "windows")]
+static RUNNING_APP_EXE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 在 WorkBuddy-app.exe 还在跑时记录它的 exe 路径。失败静默（后面还有注册表 /
+/// 文件系统两级兜底）；查不到时不清掉旧值 —— 旧值总比没有强。
+#[cfg(target_os = "windows")]
+fn capture_running_exe() {
+    // Get-Process 的 Path 属性就是主模块完整路径（Chromium 子进程与主进程同 exe）
+    let script = "Get-Process -Name WorkBuddy-app -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path";
+    let Ok(out) = hidden("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if let Some(path) = first_nonempty_line(&String::from_utf8_lossy(&out.stdout)) {
+        if let Ok(mut g) = RUNNING_APP_EXE.lock() {
+            *g = Some(PathBuf::from(path));
+        }
+    }
+}
+
+/// 多行输出里的第一条非空行（trim 过）。
+fn first_nonempty_line(s: &str) -> Option<String> {
+    s.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+}
+
+/// 从「WorkBuddy-app.exe 的真实路径」推导启动器 `WorkBuddy.exe` 的候选：
+/// 沿祖先链往上最多 3 级逐个拼（进程可能住在 `WorkBuddy\versions\<ver>\` 深处，
+/// 启动器通常在它自己旁边、上一级或上两级）。
+fn launcher_candidates_from_process(app_exe: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dir = app_exe.parent();
+    for _ in 0..3 {
+        let Some(d) = dir else { break };
+        let c = d.join("WorkBuddy.exe");
+        if !out.contains(&c) {
+            out.push(c);
+        }
+        dir = d.parent();
+    }
+    out
+}
+
+/// 注册表查询输出行（InstallLocation 目录、或已剥掉 `,N` 尾巴的 DisplayIcon）
+/// → 启动器候选：exe 行**必须恰好叫 WorkBuddy.exe**（`*WorkBuddy*` 会把
+/// WorkBuddyAssistant / WorkBuddy2Api 这些自家条目也捞进来，它们的 DisplayIcon
+/// 指向助手自己，绝不能当成客户端拉起）；其余按目录拼 `WorkBuddy.exe`
+/// （拼出来不存在的候选由 [`pick_launcher`] 的存在性过滤兜住）。
+fn launcher_candidates_from_registry_lines(lines: &[&str]) -> Vec<PathBuf> {
+    lines
+        .iter()
+        .map(|l| l.trim().trim_matches('"'))
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let p = Path::new(l);
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                (p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("WorkBuddy.exe")))
+                    .then(|| p.to_path_buf())
+            } else {
+                Some(p.join("WorkBuddy.exe"))
+            }
+        })
+        .collect()
+}
+
+/// 注册表 Uninstall 表里找 WorkBuddy：HKCU / HKLM / WOW6432Node 三处都翻。
+/// 只输出文本行，解析交给 [`launcher_candidates_from_registry_lines`]。
+#[cfg(target_os = "windows")]
+fn registry_launcher_lines() -> Vec<String> {
+    let script = "$roots = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'; Get-ChildItem $roots -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DisplayName -like '*WorkBuddy*') { if ($p.InstallLocation) { $p.InstallLocation }; if ($p.DisplayIcon) { $p.DisplayIcon -replace ',\\d*$','' } } }";
+    match hidden("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 文件系统兜底：常见安装根下找 `WorkBuddy.exe`（标准位置 + 任意名字含
+/// workbuddy 的一级子目录，浅层、不递归）。
+fn fs_launcher_candidates() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(d) = dirs::data_local_dir() {
+        roots.push(d.join("Programs"));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(v) = std::env::var(var) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        out.push(root.join("WorkBuddy").join("WorkBuddy.exe"));
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().to_lowercase().contains("workbuddy") {
+                    out.push(e.path().join("WorkBuddy.exe"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 按给定顺序取第一个真实存在的候选（调用方负责优先级排序）。
+fn pick_launcher(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 通用版启动器发现：运行进程抓到的路径 > 注册表 Uninstall > 文件系统兜底。
+/// 全部落空才报错，报错里写清搜过哪些层级，方便定位「别人机器上为什么不行」。
+#[cfg(target_os = "windows")]
+fn find_workbuddy_launcher() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(g) = RUNNING_APP_EXE.lock() {
+        if let Some(exe) = g.as_deref() {
+            candidates.extend(launcher_candidates_from_process(exe));
+        }
+    }
+    let reg_lines = registry_launcher_lines();
+    candidates.extend(launcher_candidates_from_registry_lines(
+        &reg_lines.iter().map(String::as_str).collect::<Vec<_>>(),
+    ));
+    candidates.extend(fs_launcher_candidates());
+    pick_launcher(candidates).ok_or_else(|| {
+        "未找到 WorkBuddy 启动器（已尝试：运行中进程的真实路径、注册表 Uninstall、\
+         %LOCALAPPDATA%\\Programs 与 Program Files 下名字含 WorkBuddy 的目录）；\
+         若客户端安装在非常规位置，请先启动一次 WorkBuddy 再开接管。"
+            .into()
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn open_workbuddy() -> Result<(), String> {
-    let launcher = dirs::data_local_dir()
-        .map(|d| d.join("Programs").join("WorkBuddy").join("WorkBuddy.exe"))
-        .ok_or_else(|| "无法定位 LOCALAPPDATA".to_string())?;
-    if !launcher.exists() {
-        return Err(format!("未找到 WorkBuddy 启动器：{}", launcher.display()));
-    }
+    let launcher = find_workbuddy_launcher()?;
     // 只 spawn 不 wait：wait 会阻塞到客户端自己退出
     hidden(launcher)
         .spawn()
@@ -2253,5 +2395,92 @@ mod tests {
         ];
         let all: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
         assert!(checkin_credit_readings(&accounts, &all).is_empty());
+    }
+
+    // ---------------- 启动器通用发现（2026-12-08：别人机器接管失败修复） ----------------
+
+    /// 进程 exe → 启动器候选：沿祖先链 3 级，覆盖「app exe 在自己旁边 /
+    /// versions 下 / WorkBuddy 根下」三种真实布局。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn launcher_candidates_from_process_walks_up_three_levels() {
+        let exe = Path::new(
+            r"C:\Users\17554\AppData\Local\Programs\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe",
+        );
+        let c = launcher_candidates_from_process(exe);
+        assert_eq!(
+            c[0],
+            PathBuf::from(r"C:\Users\17554\AppData\Local\Programs\WorkBuddy\versions\5.12.3\WorkBuddy.exe"),
+            "第一候选是同目录（stub 与 app exe 同位安装的形态）"
+        );
+        assert!(c.contains(&PathBuf::from(
+            r"C:\Users\17554\AppData\Local\Programs\WorkBuddy\versions\WorkBuddy.exe"
+        )));
+        assert!(c.contains(&PathBuf::from(
+            r"C:\Users\17554\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
+        )));
+        assert_eq!(c.len(), 3, "最多上溯 3 级，避免拼出 Programs\\WorkBuddy.exe 这类垃圾");
+    }
+
+    /// Get-Process 输出解析：取第一条非空行；空输出（没在跑）给 None。
+    #[test]
+    fn first_nonempty_line_skips_blank_lines() {
+        assert_eq!(
+            first_nonempty_line("C:\\Apps\\WorkBuddy\\WorkBuddy.exe\r\n"),
+            Some("C:\\Apps\\WorkBuddy\\WorkBuddy.exe".to_string())
+        );
+        assert_eq!(first_nonempty_line("\r\n  \n"), None);
+        assert_eq!(first_nonempty_line(""), None);
+    }
+
+    /// 注册表行 → 候选：exe 行原样、目录行拼 WorkBuddy.exe、空行/垃圾行
+    /// 拼出不存在的路径留给存在性过滤，绝不 panic。
+    /// 名字不是恰好 WorkBuddy.exe 的 exe 行（WorkBuddyAssistant 的 DisplayIcon
+    /// 指向助手自己）必须被拒——否则会把助手当客户端拉起。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn registry_lines_become_candidates_without_panicking() {
+        let lines = [
+            r"C:\WB\Install\",
+            r"C:\Program Files\WorkBuddy",
+            r"D:\Apps\WB\WorkBuddy.exe",
+            // 自家产品条目的 DisplayIcon：名字不匹配，拒绝
+            r"C:\Users\x\AppData\Local\WorkBuddyAssistant\workbuddy-assistant.exe",
+            r"C:\Users\x\AppData\Local\WorkBuddy2Api\workbuddy2api.exe",
+            "",
+            "   ",
+        ];
+        let c = launcher_candidates_from_registry_lines(&lines);
+        assert!(c.contains(&PathBuf::from(r"C:\WB\Install\WorkBuddy.exe")));
+        assert!(c.contains(&PathBuf::from(r"C:\Program Files\WorkBuddy\WorkBuddy.exe")));
+        assert!(c.contains(&PathBuf::from(r"D:\Apps\WB\WorkBuddy.exe")));
+        assert_eq!(c.len(), 3, "非 WorkBuddy.exe 的 exe 行必须被过滤掉");
+        assert!(!c.iter().any(|p| {
+            p.file_name().is_some_and(|n| !n.eq_ignore_ascii_case("WorkBuddy.exe"))
+        }), "所有候选都恰好叫 WorkBuddy.exe");
+    }
+
+    /// 挑选规则：按调用方给的优先级顺序，取第一个真实存在的；
+    /// 全不存在 → None（上层据此报错）。
+    #[test]
+    fn pick_launcher_takes_first_existing_in_order() {
+        let dir = std::env::temp_dir().join(format!("wb-launcher-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("WorkBuddy.exe");
+        std::fs::write(&real, b"MZ").unwrap();
+        let missing = dir.join("nope").join("WorkBuddy.exe");
+
+        assert_eq!(
+            pick_launcher(vec![missing.clone(), real.clone()]).as_deref(),
+            Some(real.as_path()),
+            "前面的候选不存在时继续往后找"
+        );
+        assert_eq!(
+            pick_launcher(vec![real.clone(), missing]).as_deref(),
+            Some(real.as_path()),
+            "优先级顺序不被存在性倒挂打乱"
+        );
+        assert_eq!(pick_launcher(vec![dir.join("ghost.exe")]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
