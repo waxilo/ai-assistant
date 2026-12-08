@@ -2029,7 +2029,6 @@ pub fn export_diagnostics(app: AppHandle) -> Result<String, String> {
             crate::install::NOT_FOUND_HINT
         ),
     };
-    #[cfg(target_os = "windows")]
     let client_env = match crate::install::running_app_exe() {
         Some(exe) => format!("{client_env}\n运行进程 exe：{}", exe.display()),
         None => client_env,

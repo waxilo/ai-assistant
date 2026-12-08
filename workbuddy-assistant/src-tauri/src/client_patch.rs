@@ -404,26 +404,35 @@ impl ClientPatcher {
     /// 用通用发现的安装根跑一轮；找不到安装根时写一条接管动态事件
     /// （只写一次，直到 [`Self::forget`] 复位）—— 这一层的缺失在旧代码里
     /// 是完全静默的，「接管全绿但对话不走反代」就是它（2026-12-08）。
+    /// 客户端只有 Windows 版：其余平台维持旧语义（整层不启用、零事件）。
     pub fn sync(&mut self, base: &str, dir: &std::path::Path) -> Vec<(String, Outcome)> {
-        match crate::install::install_root() {
-            Some(root) => {
-                self.root_missing_logged = false;
-                self.sync_root(&root, base)
-            }
-            None => {
-                if !self.root_missing_logged {
-                    self.root_missing_logged = true;
-                    crate::stealth::journal_append(
-                        dir,
-                        "patch",
-                        &format!(
-                            "客户端地址解析层：未找到客户端安装根（{}）\
-                             —— 对话不会走反代，请先启动一次 WorkBuddy 客户端再开关一次接管。",
-                            crate::install::NOT_FOUND_HINT
-                        ),
-                    );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (base, dir);
+            Vec::new()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match crate::install::install_root() {
+                Some(root) => {
+                    self.root_missing_logged = false;
+                    self.sync_root(&root, base)
                 }
-                Vec::new()
+                None => {
+                    if !self.root_missing_logged {
+                        self.root_missing_logged = true;
+                        crate::stealth::journal_append(
+                            dir,
+                            "patch",
+                            &format!(
+                                "客户端地址解析层：未找到客户端安装根（{}）\
+                                 —— 对话不会走反代，请先启动一次 WorkBuddy 客户端再开关一次接管。",
+                                crate::install::NOT_FOUND_HINT
+                            ),
+                        );
+                    }
+                    Vec::new()
+                }
             }
         }
     }

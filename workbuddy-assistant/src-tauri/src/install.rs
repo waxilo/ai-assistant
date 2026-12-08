@@ -73,28 +73,38 @@ pub const NOT_FOUND_HINT: &str =
 // 运行中进程抓取（Windows）
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "windows")]
+/// 最后一次「进程还活着时」抓到的真实 exe 路径（仅 Windows 有探测实现）。
 pub fn running_app_exe() -> Option<PathBuf> {
-    RUNNING_APP_EXE.lock().ok()?.clone()
+    #[cfg(target_os = "windows")]
+    {
+        RUNNING_APP_EXE.lock().ok()?.clone()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// 在 WorkBuddy-app.exe 还在跑时记录它的 exe 路径。失败静默（后面还有注册表 /
 /// 文件系统两级兜底）；查不到时不清掉旧值 —— 旧值总比没有强。
-#[cfg(target_os = "windows")]
+/// 客户端只有 Windows 版，其余平台为空操作。
 pub fn capture_running_exe() {
-    // Get-Process 的 Path 属性就是主模块完整路径（Chromium 子进程与主进程同 exe）
-    let script = "Get-Process -Name WorkBuddy-app -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path";
-    let Ok(out) = crate::commands::hidden("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return;
-    };
-    if let Some(path) = first_nonempty_line(&String::from_utf8_lossy(&out.stdout)) {
-        if let Ok(mut g) = RUNNING_APP_EXE.lock() {
-            *g = Some(PathBuf::from(path));
+    #[cfg(target_os = "windows")]
+    {
+        // Get-Process 的 Path 属性就是主模块完整路径（Chromium 子进程与主进程同 exe）
+        let script = "Get-Process -Name WorkBuddy-app -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path";
+        let Ok(out) = crate::commands::hidden("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if let Some(path) = first_nonempty_line(&String::from_utf8_lossy(&out.stdout)) {
+            if let Ok(mut g) = RUNNING_APP_EXE.lock() {
+                *g = Some(PathBuf::from(path));
+            }
         }
     }
 }
