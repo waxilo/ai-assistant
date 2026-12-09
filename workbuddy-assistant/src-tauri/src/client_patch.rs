@@ -38,7 +38,7 @@
 //! 备份写在目标同目录（`<file>.wb-orig`），升级时随目录一起消失，不留过期备份；
 //! 关闭接管时用它逐字还原。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,6 +69,10 @@ pub enum Outcome {
     Already,
     /// 版本锚点不匹配 —— **未动文件**，只报原因
     Incompatible(String),
+    /// 版本目录在、但 dist-server 里没有可改的产物 —— **未动文件**，带明细。
+    /// 2026-12-09 别人机器实锤：这个形态以前是静默 continue，「补丁从未落盘、
+    /// 诊断却全绿」就是它。必须浮出水面。
+    NoArtifact(String),
     /// 没找到客户端（未安装 / 非 Windows / 产物不在预期位置）
     Missing,
 }
@@ -201,8 +205,13 @@ pub fn backup_of(file: &Path) -> PathBuf {
 ///
 /// 原件备份只在**第一次**建（已存在绝不覆盖 —— 换端口重建时还原要用的就是最初那份原件）。
 pub fn patch_target(file: &Path, base: &str) -> Outcome {
-    let Ok(src) = fs::read_to_string(file) else {
-        return Outcome::Missing;
+    // 读失败不许静默（Missing 在调用方语境里会被当稳态吞掉）：目录占位、
+    // 权限、被杀软锁住都得有个说法，且随文件变化（mtime/size）可重试。
+    let src = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) => {
+            return Outcome::Incompatible(format!("无法读取目标文件（{}）：{e}", file.display()))
+        }
     };
     let bak = backup_of(file);
 
@@ -384,8 +393,17 @@ pub fn applied_port() -> u16 {
 /// 稳态心跳只做目录列举 + 一次 stat，不做文件读取；只有出现新版本、或文件被换掉
 /// （重装同版本、客户端自修复）才重新读盘。
 pub struct ClientPatcher {
-    /// 版本号 → (目标文件, 上次处理时的时间戳)
-    seen: HashMap<String, (PathBuf, (SystemTime, u64))>,
+    /// 版本号 → (目标文件, 上次处理时的时间戳, 上次烘焙的 base)
+    ///
+    /// base 也进基线：只看 mtime/size 的话，换端口会被稳态跳过，harness 里
+    /// 烘焙的还是旧端口（旧版实测存在的洞）；base 变了必须重跑 `patch_target`。
+    seen: HashMap<String, (PathBuf, (SystemTime, u64), String)>,
+    /// 版本号 → 最近一次确认补丁态的 base。只有 `Patched`/`Already` 才记录，
+    /// 产物消失 / 不兼容即撤销 —— `any_confirmed_at` 是「客户端层就绪」的唯一真相。
+    confirmed: HashMap<String, String>,
+    /// 已报过「无产物」事件的版本号（心跳 5s 一轮不能刷屏；产物恢复即复位，
+    /// 再次消失会重报 —— 别把新故障当旧稳态吞了）
+    artifact_missing: HashSet<String>,
     /// 「安装根缺失」事件是否已写过（心跳 5s 一轮，不能刷屏；forget 时复位）
     root_missing_logged: bool,
 }
@@ -398,7 +416,20 @@ impl Default for ClientPatcher {
 
 impl ClientPatcher {
     pub fn new() -> Self {
-        Self { seen: HashMap::new(), root_missing_logged: false }
+        Self {
+            seen: HashMap::new(),
+            confirmed: HashMap::new(),
+            artifact_missing: HashSet::new(),
+            root_missing_logged: false,
+        }
+    }
+
+    /// 是否有至少一个版本确认处于该 base 的补丁态。
+    ///
+    /// 监督线程拿它决定 `mark_applied`/`mark_cleared` —— 「客户端补丁已落定端口」
+    /// 这个诊断信号从此只说真话：文件真的被打上了才算数。
+    pub fn any_confirmed_at(&self, base: &str) -> bool {
+        self.confirmed.values().any(|b| b == base)
     }
 
     /// 用通用发现的安装根跑一轮；找不到安装根时写一条接管动态事件
@@ -437,23 +468,41 @@ impl ClientPatcher {
         }
     }
 
-    /// 返回本轮「值得写事件流」的结论（Patched / Incompatible）。
+    /// 返回本轮「值得写事件流」的结论（Patched / Incompatible / NoArtifact）。
     pub fn sync_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
         let mut out = Vec::new();
         for (version, dir) in list_versions(root) {
-            if let Some((file, stamp)) = self.seen.get(&version) {
-                if file_stamp(file) == Some(*stamp) {
+            if let Some((file, stamp, last_base)) = self.seen.get(&version) {
+                // 稳态 = 文件没被换过 **且** base 没变（换端口/换入口必须重烘焙）
+                if file_stamp(file) == Some(*stamp) && last_base == base {
                     continue;
                 }
             }
-            let Some(file) = find_harness(&harness_dir(&dir)) else {
-                // 该版本里没有可改的产物（旧版客户端/未解包）：不记基线、不刷屏
+            let harness = harness_dir(&dir);
+            let Some(file) = find_harness(&harness) else {
+                // 版本目录在、可改的产物不在（未解包完 / 结构变了）。以前这里静默
+                // continue，「补丁从未落盘、动态却全绿」零线索 —— 2026-12-09 别人
+                // 机器实锤。现在每版本报一次（心跳 5s 一轮，不能刷屏）。
+                if self.artifact_missing.insert(version.clone()) {
+                    out.push((version.clone(), Outcome::NoArtifact(missing_reason(&harness))));
+                }
+                self.confirmed.remove(&version);
                 continue;
             };
+            self.artifact_missing.remove(&version);
             let stamp = file_stamp(&file);
             let outcome = patch_target(&file, base);
+            match &outcome {
+                Outcome::Patched | Outcome::Already => {
+                    self.confirmed.insert(version.clone(), base.to_string());
+                }
+                _ => {
+                    self.confirmed.remove(&version);
+                }
+            }
             if let Some(s) = stamp {
-                self.seen.insert(version.clone(), (file.clone(), s));
+                self.seen
+                    .insert(version.clone(), (file.clone(), s, base.to_string()));
             }
             if outcome.is_notable() {
                 out.push((version, outcome));
@@ -465,7 +514,27 @@ impl ClientPatcher {
     /// 把已经处理过的版本清单清空（换端口/关接管后用不到，留着防误判）
     pub fn forget(&mut self) {
         self.seen.clear();
+        self.confirmed.clear();
+        self.artifact_missing.clear();
         self.root_missing_logged = false;
+    }
+}
+
+/// 「找不到可改产物」的明细：目录不存在 / 没有 .cjs / 有 .cjs 但都不含锚点。
+/// 三种成因的处置完全不同，写进事件里远程才能定位。
+fn missing_reason(dir: &Path) -> String {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().collect::<Vec<_>>(),
+        Err(_) => return format!("产物目录不存在：{}", dir.display()),
+    };
+    let cjs = entries
+        .iter()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "cjs"))
+        .count();
+    if cjs == 0 {
+        format!("产物目录里没有 .cjs 文件：{}", dir.display())
+    } else {
+        format!("{cjs} 个 .cjs 均不含 {DEF_ANCHOR} 锚点：{}", dir.display())
     }
 }
 
@@ -684,15 +753,122 @@ mod tests {
         assert_eq!(cmp_version("5.12.10", "5.12.3"), std::cmp::Ordering::Greater);
     }
 
-    // ---- 场景 11：目录里没有可改产物 ⇒ 静默跳过（不报 Missing 刷屏）----
+    // ---- 场景 11：目录里没有可改产物 ⇒ 报一次 NoArtifact（不再静默空转）----
+    // 2026-12-09 朋友机器实锤：这层静默 continue 时，「补丁从未落盘」在日志里
+    // 一条线索都没有，诊断却报「补丁已落定端口」—— 全绿假象就是这么来的。
     #[test]
-    fn sync_skips_version_without_harness() {
+    fn sync_reports_version_without_harness_once() {
         let root = sandbox();
         let dir = harness_dir(&root.join("5.12.3"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("x.cjs"), "var a=1;").unwrap();
         let mut p = ClientPatcher::new();
-        assert!(p.sync_root(&root, URL_8787).is_empty());
+
+        let first = p.sync_root(&root, URL_8787);
+        assert_eq!(first.len(), 1, "首轮必须报 NoArtifact，不许静默");
+        assert_eq!(first[0].0, "5.12.3");
+        let Outcome::NoArtifact(why) = &first[0].1 else {
+            panic!("应为 NoArtifact，实为 {:?}", first[0].1);
+        };
+        assert!(why.contains("锚点"), "明细要说明是锚点没找到：{why}");
+
+        // 稳态：同一版本不再刷屏
+        assert!(p.sync_root(&root, URL_8787).is_empty(), "第二轮起不重复报");
+
+        // 没确认过任何版本处于补丁态
+        assert!(!p.any_confirmed_at(URL_8787));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 14：报过 NoArtifact 后产物补回来 ⇒ 正常打补丁，去重可复位 ----
+    #[test]
+    fn no_artifact_resets_once_artifact_appears() {
+        let root = sandbox();
+        let dir = harness_dir(&root.join("5.12.3"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.cjs"), "var a=1;").unwrap();
+        let mut p = ClientPatcher::new();
+        assert!(matches!(p.sync_root(&root, URL_8787)[0].1, Outcome::NoArtifact(_)));
+
+        // 产物出现（例如官方解包完成）：正常打上，事件恢复
+        let file = dir.join("9835.cjs");
+        fs::write(&file, SRC).unwrap();
+        let second = p.sync_root(&root, URL_8787);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1, Outcome::Patched);
+        assert!(p.any_confirmed_at(URL_8787), "打上后必须确认");
+
+        // 产物又消失：去重集已复位，要再报一次（别把新故障当旧稳态吞了）
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(backup_of(&file)).unwrap_or_default();
+        let third = p.sync_root(&root, URL_8787);
+        assert_eq!(third.len(), 1);
+        assert!(matches!(third[0].1, Outcome::NoArtifact(_)));
+        assert!(!p.any_confirmed_at(URL_8787), "产物没了确认必须撤掉");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 15：确认信号 —— Patched 后真、Incompatible 后假 ----
+    #[test]
+    fn confirmed_tracks_patched_state_only() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+        let mut p = ClientPatcher::new();
+
+        p.sync_root(&root, URL_8787);
+        assert!(p.any_confirmed_at(URL_8787));
+        assert!(!p.any_confirmed_at(URL_8899), "别的端口不算确认");
+
+        // 文件被换成锚点不兼容的版本 ⇒ 确认撤掉，事件照报
+        let dup = SRC.replace(
+            "if(r?.trim())return r;",
+            "if(r?.trim())return r;if(n?.trim())return n;",
+        );
+        fs::write(&file, &dup).unwrap();
+        let again = p.sync_root(&root, URL_8787);
+        assert_eq!(again.len(), 1, "文件变了要重处理并报 Incompatible");
+        assert!(matches!(again[0].1, Outcome::Incompatible(_)));
+        assert!(!p.any_confirmed_at(URL_8787), "补丁态失效必须撤确认");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 16：稳态下换端口 ⇒ 重新烘焙，确认跟到新端口 ----
+    // 旧代码 seen 只看 mtime/size：换端口被稳态跳过，harness 里烘焙的还是旧端口。
+    #[test]
+    fn sync_rebakes_base_when_port_changes_in_steady_state() {
+        let root = sandbox();
+        let (_, file) = fake_version(&root, "5.12.3");
+        let mut p = ClientPatcher::new();
+
+        p.sync_root(&root, URL_8787);
+        assert!(p.sync_root(&root, URL_8787).is_empty(), "同端口稳态不报");
+
+        // 换端口：必须重跑（文件内容会变），确认跟到新端口、旧端口失效
+        let rebaked = p.sync_root(&root, URL_8899);
+        assert_eq!(rebaked.len(), 1, "换端口必须重新烘焙");
+        assert_eq!(rebaked[0].1, Outcome::Patched);
+        assert!(fs::read_to_string(&file).unwrap().contains("127.0.0.1:8899"));
+        assert!(p.any_confirmed_at(URL_8899));
+        assert!(!p.any_confirmed_at(URL_8787), "旧端口确认要撤掉");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 17：目标文件读不到（目录占位/权限） ⇒ Incompatible，不许静默 Missing ----
+    #[test]
+    fn unreadable_target_is_incompatible_not_missing() {
+        let root = sandbox();
+        let dir = harness_dir(&root.join("5.12.3"));
+        fs::create_dir_all(dir.join("9835.cjs")).unwrap(); // 用同名目录占位
+
+        let outcome = patch_target(&dir.join("9835.cjs"), URL_8787);
+        assert!(
+            matches!(outcome, Outcome::Incompatible(_)),
+            "读失败必须以 Incompatible 浮出水面，实为 {outcome:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

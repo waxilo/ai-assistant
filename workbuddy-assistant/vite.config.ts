@@ -10,7 +10,9 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // Tauri 内嵌 WebView 把 localhost 解析成 IPv4（127.0.0.1）；只监听 [::1] 会导致
+    // 窗口白屏。监听 "::"（IPv6 any，Windows 上默认双栈）可同时接受 IPv4 / IPv6。
+    host: host || "::",
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     watch: {
       // 不要监听 src-tauri 下的 Rust 源码，避免触发前端热重载

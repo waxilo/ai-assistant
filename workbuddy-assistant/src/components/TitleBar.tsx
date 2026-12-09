@@ -18,11 +18,22 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
  * 最大化按钮的图标靠监听 resized 事件刷新：没有「最大化状态变了」的事件可读，
  * 而任何进出最大化都会伴随一次 resize，去查一次 `isMaximized()` 即可。
  */
+/** 普通浏览器里没有 Tauri 注入对象，返回 null，避免整棵 React 树被异常卸载 */
+function safeGetWindow() {
+  try {
+    if (!(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) return null;
+    return getCurrentWindow();
+  } catch {
+    return null;
+  }
+}
+
 export function TitleBar() {
-  const win = getCurrentWindow();
+  const win = safeGetWindow();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
+    if (!win) return;
     let alive = true;
     const sync = () => void win.isMaximized().then((m) => alive && setMaximized(m));
     sync();
@@ -37,7 +48,7 @@ export function TitleBar() {
     <div className="titlebar">
       <div className="titlebar-drag" data-tauri-drag-region />
       <div className="win-btns">
-        <button className="win-btn" title="最小化" onClick={() => void win.minimize()}>
+        <button className="win-btn" title="最小化" onClick={() => void win?.minimize()}>
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
             <path d="M2.5 6.5h7" stroke="currentColor" strokeWidth="1.2" />
           </svg>
@@ -45,7 +56,7 @@ export function TitleBar() {
         <button
           className="win-btn"
           title={maximized ? "还原" : "最大化"}
-          onClick={() => void win.toggleMaximize()}
+          onClick={() => void win?.toggleMaximize()}
         >
           {maximized ? (
             <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
@@ -58,7 +69,7 @@ export function TitleBar() {
             </svg>
           )}
         </button>
-        <button className="win-btn close" title="关闭（缩到托盘）" onClick={() => void win.close()}>
+        <button className="win-btn close" title="关闭（缩到托盘）" onClick={() => void win?.close()}>
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
             <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.2" />
           </svg>

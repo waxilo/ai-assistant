@@ -456,6 +456,13 @@ fn report_client_patch(
                     "客户端地址解析层：{version} 未改动（{why}）；配置层接管仍在，但对话不保证走反代"
                 ),
             ),
+            Outcome::NoArtifact(why) => crate::stealth::journal_append(
+                dir,
+                "patch",
+                &format!(
+                    "客户端地址解析层：{version} 找不到可改的对话基址产物（{why}）—— 补丁没有落点，对话不会走反代"
+                ),
+            ),
             Outcome::Already | Outcome::Missing => {}
         }
     }
@@ -545,7 +552,15 @@ pub fn spawn(app: tauri::AppHandle) {
                     // 并整体回滚（2026-12-07 19:32 实测：8 秒窗口刚好被重活吃满）。
                     let url = stealth::url_for_port(port);
                     report_client_patch(&dir, &url, client.sync(&url, &dir));
-                    crate::client_patch::mark_applied(port);
+                    // 落定信号只说真话：至少一个版本确认被打上（Patched/Already）才算
+                    // 就绪。以前无条件 mark_applied，「补丁从未落盘但诊断报已落定」
+                    // 的假绿灯就是这么来的（2026-12-09 别人机器实锤）。没确认就清零，
+                    // `wait_for_takeover` 会如实判失败并回滚，日志里有事件指路。
+                    if client.any_confirmed_at(&url) {
+                        crate::client_patch::mark_applied(port);
+                    } else {
+                        crate::client_patch::mark_cleared();
+                    }
 
                     // product 配置层全量接管（含换端口重绑后的重新覆盖）
                     let changed = patcher
