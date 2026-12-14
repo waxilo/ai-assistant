@@ -894,7 +894,9 @@ fn handle_conn(mut stream: TcpStream, app: tauri::AppHandle) {
     let host = settings.default_base_url;
     let bare = normalize_target(&req.target);
     let path = upstream_path(bare).to_string();
-    let is_chat = bare == "/chat/completions";
+    // 裸路径（老 CLI env 覆盖）与 /v2 前缀（新版 product/models[].url 补丁）都算对话；
+    // 判定与转发共用 CHAT_PATHS 常量，避免两处口径再漂移。
+    let is_chat = is_chat_path(bare);
     let model = if is_chat { body_model(body) } else { None };
     let url = upstream_url(&host, &path);
 
@@ -959,13 +961,13 @@ fn handle_conn(mut stream: TcpStream, app: tauri::AppHandle) {
             Ok(resp) => {
                 // 是不是「该走限流无感切换」的响应：会话内聊天 + 命中启用切换的模型 + 上游 429。
                 // 先算一次，下面两条路径共用——防御优先那条也得先认出这是限流。
-                let rate_limited = is_chat
-                    && resp.status() == 429
-                    && is_rate_limited_model(
-                        model.as_deref(),
-                        &free_set,
-                        &settings.rate_limit_models,
-                    );
+                let rate_limited = should_failover(
+                    is_chat,
+                    resp.status(),
+                    model.as_deref(),
+                    &free_set,
+                    &settings.rate_limit_models,
+                );
 
                 // 防御优先（`failover_on_rate_limit = false`）：429 原样透传，并且**连冷却都不记**。
                 // 记了冷却就等于放行「本会话的下一个请求换到别的账号」——那正是要避免的
@@ -1066,13 +1068,36 @@ fn normalize_target(target: &str) -> &str {
 /// `Empty stream: upstream gateway sent only placeholder chunks (chunks=0, bytes=0)`。
 /// 所以转发前必须改写成网关真实路由 `/v2/chat/completions`。
 fn upstream_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(rest) = path.strip_prefix("/chat/completions") {
-        // 精确匹配裸路径（可带查询串），避免误伤 /chat/completions-foo 之类的路径
+    let bare_path = CHAT_PATHS[0]; // "/chat/completions"（裸路径，需补 /v2）
+    if let Some(rest) = path.strip_prefix(bare_path) {
+        // 精确匹配裸路径（可带查询串），避免误伤 /chat/completions-foo 之类的路径；
+        // 带 /v2 前缀的形态已是网关真实路由，原样返回。
         if rest.is_empty() || rest.starts_with('?') {
-            return format!("/v2/chat/completions{rest}").into();
+            return format!("{}{}", CHAT_PATHS[1], rest).into();
         }
     }
     path.into()
+}
+
+/// 对话请求判定：**裸路径** `/chat/completions` 与 **带 /v2 前缀** `/v2/chat/completions`
+/// 都认（可带查询串），其余一律不算。
+///
+/// # 为什么要认两条
+///
+/// 历史上 CLI 在 `CODEBUDDY_BASE_URL` 覆盖模式下发裸路径，所以判定写死成
+/// `bare == "/chat/completions"`。2026-12-04 服务端改版后，客户端的 product 配置
+/// 把模型 `url` 写成 `http://127.0.0.1:8787/v2`，harness 再拼上 `/chat/completions`，
+/// 代理实际收到的是 `/v2/chat/completions`——旧判定为 false，于是 `model` 不算、
+/// 免费模型集不拉、`rate_limited` 恒 false：429 原样透传，限流无感切换整条链路失效
+/// （生产日志实锤：`route_start` 140 条但 `proxy_request` / `failover` 均 0 条）。
+///
+/// 与 [`upstream_path`] 的关系：那条函数负责把裸路径**补成** `/v2/...` 再转发；
+/// 这里负责判定「这是不是一次对话」，两条形态都得认。归一化口径由两处共用同一
+/// 常量路径拼成，避免判定与转发各写一套再漂移。
+const CHAT_PATHS: [&str; 2] = ["/chat/completions", "/v2/chat/completions"];
+fn is_chat_path(path: &str) -> bool {
+    let bare = path.split('?').next().unwrap_or(path);
+    CHAT_PATHS.contains(&bare)
 }
 
 /// 从对话请求体里取 `model` 字段（解析失败返回 None，不阻断转发）。
@@ -1154,6 +1179,18 @@ fn is_rate_limited_model(
     enabled: &[String],
 ) -> bool {
     is_free_model(model, free) || model.is_some_and(|m| enabled.iter().any(|e| e == m))
+}
+
+/// 「该走限流无感切换」的完整判定（抽成纯函数，便于把「路径 → 对话 → 429 → 命中模型」
+/// 整条决策链纳入单测）。三个条件缺一不可：对话请求 + 上游 429 + 命中启用切换的模型。
+fn should_failover(
+    is_chat: bool,
+    status: reqwest::StatusCode,
+    model: Option<&str>,
+    free: &HashSet<String>,
+    enabled: &[String],
+) -> bool {
+    is_chat && status == 429 && is_rate_limited_model(model, free, enabled)
 }
 
 /// 单个模型的描述（供 UI 勾选限流切换范围）
@@ -1799,6 +1836,81 @@ mod tests {
             upstream_path("/chat/completions?a=b"),
             "/v2/chat/completions?a=b"
         );
+    }
+
+    #[test]
+    fn is_chat_path_accepts_both_bare_and_v2_routes() {
+        // 本次回归的根因：新版 product 补丁把模型 URL 写成 .../v2，harness 拼上
+        // /chat/completions ⇒ 代理收到 /v2/chat/completions。判定必须两条都认。
+        assert!(is_chat_path("/chat/completions"));
+        assert!(is_chat_path("/chat/completions?a=b"));
+        assert!(is_chat_path("/v2/chat/completions"));
+        assert!(is_chat_path("/v2/chat/completions?a=b"));
+    }
+
+    #[test]
+    fn is_chat_path_rejects_non_chat_routes() {
+        for path in [
+            "/v2/chat/completions-extra",
+            "/chat/completions-extra",
+            "/v2/models",
+            "/v1/models",
+            "/",
+            "",
+        ] {
+            assert!(!is_chat_path(path), "非对话路径被误判为 chat：{path}");
+        }
+    }
+
+    /// 端到端判定链：把客户端真实发出的 target 走一遍
+    /// 「归一化 → 对话判定 → 取模型 → 429 + 命中模型 ⇒ 进入切换」，
+    /// 钉住这次的接缝——过去 `is_chat` 对 `/v2/chat/completions` 为 false，
+    /// 整条「读 429 → 冷却 → 换号」链路被跳过，客户端直接看到频率限制提示。
+    #[test]
+    fn v2_chat_target_enters_failover_decision() {
+        let cases = [
+            "http://127.0.0.1:8787/v2/chat/completions",
+            "/v2/chat/completions",
+            "/chat/completions",
+        ];
+        let free: HashSet<String> = ["hy4flash-free".into()].into_iter().collect();
+        for target in cases {
+            let bare = normalize_target(target);
+            let is_chat = is_chat_path(bare);
+            assert!(is_chat, "未被判为对话请求：{target}");
+            let model = body_model(br#"{"model":"hy4flash-free"}"#);
+            assert!(
+                should_failover(is_chat, reqwest::StatusCode::TOO_MANY_REQUESTS, model.as_deref(), &free, &[]),
+                "429 + 免费模型应进入切换：{target}"
+            );
+        }
+    }
+
+    /// 对照：同一条 /v2 对话路径，若上游不是 429（例如正常 200），不得触发切换——
+    /// 防止「认了 /v2 路径后把所有响应都当限流」的过度修复。
+    #[test]
+    fn v2_chat_target_without_429_does_not_failover() {
+        let free: HashSet<String> = ["hy4flash-free".into()].into_iter().collect();
+        let model = body_model(br#"{"model":"hy4flash-free"}"#);
+        assert!(is_chat_path(normalize_target("/v2/chat/completions")));
+        for status in [
+            reqwest::StatusCode::OK,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                !should_failover(true, status, model.as_deref(), &free, &[]),
+                "{status} 不该触发限流切换"
+            );
+        }
+        // 非对话路径即便 429 也不切换
+        assert!(!should_failover(
+            false,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            model.as_deref(),
+            &free,
+            &[]
+        ));
     }
 
     #[test]
