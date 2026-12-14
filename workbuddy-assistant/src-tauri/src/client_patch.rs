@@ -333,6 +333,14 @@ fn contains_anchor(path: &Path) -> bool {
     }
 }
 
+/// 是不是版本号目录名：点分、每段都是纯数字（`5.13.1`）。
+///
+/// 非版本号目录不能混进来：`versions` 下的 `.5.13.1.stub`（升级占位）、`backup`
+/// 若被当成版本，会被误报 NoArtifact「补丁没有落点」，与真实故障无法区分。
+fn is_version_dir(name: &str) -> bool {
+    !name.is_empty() && name.split('.').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// 版本目录 → (版本号, 目录)，按版本号降序（新版本优先处理，事件流里也先看到它）
 fn list_versions(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = fs::read_dir(root)
@@ -340,6 +348,7 @@ fn list_versions(root: &Path) -> Vec<(String, PathBuf)> {
             rd.flatten()
                 .filter(|e| e.path().is_dir())
                 .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .filter(|(name, _)| is_version_dir(name))
                 .collect()
         })
         .unwrap_or_default();
@@ -447,7 +456,7 @@ impl ClientPatcher {
             match crate::install::install_root() {
                 Some(root) => {
                     self.root_missing_logged = false;
-                    self.sync_root(&root, base)
+                    self.sync_from_install_root(&root, base)
                 }
                 None => {
                     if !self.root_missing_logged {
@@ -511,6 +520,13 @@ impl ClientPatcher {
         out
     }
 
+    /// 从「安装根」（含 versions 子目录那层）跑一轮补丁同步。
+    /// 必须下钻一层到 versions 再列版本：安装根直属的 versions/share-target/Assets
+    /// 不是版本号（2026-12-14 dev 版接管 15s 超时的根因）。
+    fn sync_from_install_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
+        self.sync_root(&crate::install::versions_root_of(root), base)
+    }
+
     /// 把已经处理过的版本清单清空（换端口/关接管后用不到，留着防误判）
     pub fn forget(&mut self) {
         self.seen.clear();
@@ -544,9 +560,14 @@ fn missing_reason(dir: &Path) -> String {
 /// 不必为找锚点去流式读整份 25MB 的产物。关闭接管、客户端不存在时都是这条路径。
 pub fn restore_all() -> usize {
     match crate::install::install_root() {
-        Some(root) => restore_all_in(&root),
+        Some(root) => restore_all_from_install_root(&root),
         None => 0,
     }
+}
+
+/// 从「安装根」（含 versions 子目录那层）整机还原，同样下钻 versions。
+fn restore_all_from_install_root(root: &Path) -> usize {
+    restore_all_in(&crate::install::versions_root_of(root))
 }
 
 fn restore_all_in(root: &Path) -> usize {
@@ -893,5 +914,86 @@ mod tests {
         assert_eq!(restore_all_in(&root), 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 18（本次根因）：从「安装根」同步必须在 versions/<ver> 下找到产物 ----
+    // 2026-12-14 dev 版接管 15s 超时：sync 把含 versions 那层的安装根直接喂给
+    // sync_root，结果列出 versions/share-target/Assets 当版本，补丁从未落盘。
+    #[test]
+    fn sync_from_install_root_confirms_real_version_under_versions_dir() {
+        let install = sandbox();
+        let versions = install.join("versions");
+        let (_, file) = fake_version(&versions, "5.13.1");
+        let mut p = ClientPatcher::new();
+
+        let out = p.sync_from_install_root(&install, URL_8787);
+        assert!(
+            out.iter().any(|(_, o)| *o == Outcome::Patched),
+            "应给 versions/5.13.1 打补丁，实得：{out:?}"
+        );
+        assert!(
+            p.any_confirmed_at(URL_8787),
+            "真实版本必须确认落定，否则 wait_for_takeover 15s 超时回滚"
+        );
+        assert!(fs::read_to_string(&file).unwrap().contains(MARKER));
+
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    // ---- 场景 19：安装根直属目录不是版本，不许当成产物缺失来报 ----
+    #[test]
+    fn sync_from_install_root_ignores_non_version_dirs_at_install_root() {
+        let install = sandbox();
+        for d in ["share-target", "Assets"] {
+            let h = harness_dir(&install.join(d));
+            fs::create_dir_all(&h).unwrap();
+            fs::write(h.join("x.cjs"), "var a=1;").unwrap();
+        }
+        let mut p = ClientPatcher::new();
+
+        let out = p.sync_from_install_root(&install, URL_8787);
+        assert!(
+            out.is_empty(),
+            "安装根直属子目录不是版本，不该报 NoArtifact：{out:?}"
+        );
+        assert!(!p.any_confirmed_at(URL_8787));
+
+        let _ = fs::remove_dir_all(&install);
+    }
+
+    // ---- 场景 20：versions 下只认版本号目录，.stub 不能当成待打版本刷事件 ----
+    #[test]
+    fn list_versions_skips_stub_and_non_numeric_dirs() {
+        let root = sandbox();
+        let versions = root.join("versions");
+        for d in ["5.13.1", ".5.13.1.stub", "backup", "5.12.3"] {
+            fs::create_dir_all(versions.join(d)).unwrap();
+        }
+
+        let got: Vec<String> = list_versions(&versions)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(
+            got,
+            vec!["5.13.1", "5.12.3"],
+            "只认数字版本号目录，stub/backup 不该混进来：{got:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 场景 21（本次根因）：从安装根整机还原也要下钻 versions ----
+    #[test]
+    fn restore_all_from_install_root_restores_under_versions_dir() {
+        let install = sandbox();
+        let versions = install.join("versions");
+        let (_, file) = fake_version(&versions, "5.13.1");
+        assert_eq!(patch_target(&file, URL_8787), Outcome::Patched);
+
+        assert_eq!(restore_all_from_install_root(&install), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), SRC);
+
+        let _ = fs::remove_dir_all(&install);
     }
 }

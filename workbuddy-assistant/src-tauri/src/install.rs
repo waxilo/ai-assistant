@@ -63,6 +63,15 @@ pub fn valid_root(p: &Path) -> bool {
     p.join(VERSIONS).is_dir()
 }
 
+/// 从安装根下钻到版本目录的父目录：`...\WorkBuddy` → `...\WorkBuddy\versions`。
+///
+/// `install_root()` 返回的是「含 versions 子目录的那层」，而 `list_versions` 期望
+/// 的是「直接装着各版本号子目录的那层」——差这一层时补丁永远找不到落点
+/// （2026-12-14 dev 版接管 15s 超时实锤）。所有要列版本的调用方都走这里。
+pub fn versions_root_of(root: &Path) -> PathBuf {
+    root.join(VERSIONS)
+}
+
 /// 「找不到客户端」时的统一提示：列出搜过的层级，并给出可执行的出路。
 pub const NOT_FOUND_HINT: &str =
     "已尝试：运行中进程的真实路径、注册表 Uninstall、\
@@ -432,6 +441,16 @@ mod tests {
                 PathBuf::from(r"C:\WB\Install"),
                 PathBuf::from(r"C:\Users\x\AppData\Local\Programs\WorkBuddy")
             ]
+        );
+    }
+
+    /// 安装根 → 版本父目录：差这一层就是 2026-12-14 接管超时的根因。
+    #[test]
+    fn versions_root_of_descends_one_level() {
+        let root = std::path::Path::new(r"C:\Apps\WorkBuddy");
+        assert_eq!(
+            versions_root_of(root),
+            PathBuf::from(r"C:\Apps\WorkBuddy\versions")
         );
     }
 
