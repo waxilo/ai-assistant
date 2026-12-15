@@ -1,12 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
-import type { Account } from "../types";
+import type { Account, CheckinRecord } from "../types";
 
 function statusLabel(status: string) {
   if (status === "ready") return "可用";
   if (status === "needs_login") return "登录已失效";
   if (status === "captcha") return "需验证";
   return status;
+}
+
+function checkinTone(r: CheckinRecord) {
+  if (r.success) return r.already ? "already" : "ok";
+  if (r.no_task) return "no_task";
+  return "fail";
+}
+
+function checkinLabel(r: CheckinRecord) {
+  if (r.success) {
+    if (r.already) return "今日已签";
+    return r.credit ? `已签 +${r.credit}` : "今日已签";
+  }
+  if (r.no_task) return "无签到活动";
+  return "签到失败";
 }
 
 export function AccountsPage({
@@ -21,6 +36,8 @@ export function AccountsPage({
   const [importing, setImporting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
+  const [checking, setChecking] = useState<string | null>(null);
+  const [checkingAll, setCheckingAll] = useState(false);
   const mounted = useRef(false);
 
   const refresh = async (notify: boolean) => {
@@ -90,6 +107,56 @@ export function AccountsPage({
     }
   };
 
+  const checkin = async (acc: Account) => {
+    setChecking(acc.id);
+    try {
+      const updated = await api.checkinOne(acc.id);
+      const rec = updated.checkin;
+      if (rec?.success) {
+        toast(
+          rec.already
+            ? `${acc.name} 今天已签到`
+            : `${acc.name} 签到成功${rec.credit ? ` +${rec.credit} 额度` : ""}`
+        );
+      } else if (rec?.no_task) {
+        toast(`${acc.name} 无签到活动`);
+      } else {
+        toast(`签到失败：${rec?.message || "未知错误"}`);
+      }
+      onRefresh();
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      setChecking(null);
+    }
+  };
+
+  const checkinAll = async () => {
+    setCheckingAll(true);
+    try {
+      const list = await api.checkinAll();
+      if (list.length === 0) {
+        toast("还没有账号");
+        return;
+      }
+      const recs = list
+        .map((a) => a.checkin)
+        .filter((r): r is CheckinRecord => Boolean(r));
+      const signed = recs.filter((r) => r.success && !r.already).length;
+      const already = recs.filter((r) => r.success && r.already).length;
+      const noTask = recs.filter((r) => r.no_task).length;
+      const failed = recs.filter((r) => !r.success && !r.no_task).length;
+      toast(
+        `签到完成：成功 ${signed} / 已签 ${already} / 无活动 ${noTask} / 失败 ${failed}`
+      );
+      onRefresh();
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      setCheckingAll(false);
+    }
+  };
+
   return (
     <section className="page">
       <div className="page-head">
@@ -102,6 +169,13 @@ export function AccountsPage({
         <div className="head-actions">
           <button className="btn ghost" disabled={refreshing} onClick={() => refresh(true)}>
             {refreshing ? "刷新中…" : "刷新积分"}
+          </button>
+          <button
+            className="btn ghost"
+            disabled={checkingAll || checking !== null || accounts.length === 0}
+            onClick={checkinAll}
+          >
+            {checkingAll ? "签到中…" : "全部签到"}
           </button>
           <button className="btn primary" disabled={importing} onClick={importLocal}>
             {importing ? "读取中…" : "从本机豆包导入"}
@@ -161,6 +235,14 @@ export function AccountsPage({
                   </span>
                 )}
                 {acc.membership && <span className="chip member">{acc.membership}</span>}
+                {acc.checkin_today && acc.checkin && (
+                  <span
+                    className={`chip checkin ${checkinTone(acc.checkin)}`}
+                    title={acc.checkin.message}
+                  >
+                    {checkinLabel(acc.checkin)}
+                  </span>
+                )}
                 <span className={`chip ${acc.status}`}>{statusLabel(acc.status)}</span>
               </div>
               <div className="muted small">
@@ -170,6 +252,13 @@ export function AccountsPage({
                   : ""}
               </div>
               <div className="row gap">
+                <button
+                  className="btn ghost"
+                  disabled={checking !== null || checkingAll}
+                  onClick={() => checkin(acc)}
+                >
+                  {checking === acc.id ? "签到中…" : "签到"}
+                </button>
                 <button className="btn ghost" disabled={testing === acc.id} onClick={() => test(acc)}>
                   {testing === acc.id ? "对话中…" : "测试对话"}
                 </button>

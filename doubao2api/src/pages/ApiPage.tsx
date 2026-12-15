@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "../api";
-import type { Account, DebugResult, GatewayInfo, ModelInfo, QoderState, Settings } from "../types";
+import { QuickConnectPanel, type QuickConnectTab } from "../components/QuickConnect";
+import type {
+  Account,
+  CodexState,
+  DebugResult,
+  GatewayInfo,
+  ModelInfo,
+  QoderState,
+  Settings,
+} from "../types";
 
 export function ApiPage({
   settings,
@@ -31,6 +40,26 @@ export function ApiPage({
   const [pickedIds, setPickedIds] = useState<string[]>([]);
   const [qoderDefault, setQoderDefault] = useState("");
 
+  const [codex, setCodex] = useState<CodexState | null>(null);
+  const [codexBusy, setCodexBusy] = useState(false);
+  const [codexPicked, setCodexPicked] = useState<string[]>([]);
+  const [codexDefault, setCodexDefault] = useState("");
+  // 两个都接入了就默认停在已接的那个 tab 上；用户手动切过之后不再被状态更新拽走
+  const [qcTab, setQcTab] = useState<QuickConnectTab | null>(null);
+  const [qcTouched, setQcTouched] = useState(false);
+
+  const refreshCodex = useCallback(async () => {
+    try {
+      setCodex(await api.codexStatus());
+    } catch {
+      setCodex(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCodex();
+  }, [refreshCodex]);
+
   const refreshQoder = useCallback(async () => {
     try {
       setQoder(await api.qoderStatus());
@@ -42,6 +71,18 @@ export function ApiPage({
   useEffect(() => {
     void refreshQoder();
   }, [refreshQoder, settings.gateway_port, settings.gateway_api_key, settings.gateway_enabled]);
+
+  // 默认 tab：先看已接入的那个，都没接就看 Qoder（与原来的上下顺序一致）
+  useEffect(() => {
+    if (qcTouched) return;
+    if (qoder === null && codex === null) return;
+    setQcTab(codex?.connected && !qoder?.connected ? "codex" : "qoder");
+  }, [qcTouched, qoder, codex]);
+  const activeQc: QuickConnectTab = qcTab ?? "qoder";
+  const pickQcTab = (t: QuickConnectTab) => {
+    setQcTouched(true);
+    setQcTab(t);
+  };
 
   useEffect(() => {
     if (!models.length) return;
@@ -66,12 +107,65 @@ export function ApiPage({
     );
   };
 
+  const toggleCodexPick = (id: string) => {
+    setCodexPicked((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  useEffect(() => {
+    if (!models.length) return;
+    setCodexPicked((prev) => {
+      const kept = prev.filter((id) => models.some((m) => m.id === id));
+      if (kept.length) return kept;
+      const fromCodex = codex?.catalogModels?.filter((id) =>
+        models.some((m) => m.id === id)
+      );
+      return fromCodex?.length ? fromCodex : models.map((m) => m.id);
+    });
+  }, [models, codex?.catalogModels]);
+
+  useEffect(() => {
+    if (!codexPicked.length) return;
+    if (!codexPicked.includes(codexDefault)) {
+      setCodexDefault(
+        codexPicked.includes(settings.default_model)
+          ? settings.default_model
+          : codexPicked[0]
+      );
+    }
+  }, [codexPicked, codexDefault, settings.default_model]);
+
+  const connectCodex = async () => {
+    setCodexBusy(true);
+    try {
+      setCodex(await api.codexConnect(codexPicked, codexDefault));
+      toast("Codex 已接入，重启 Codex 后生效");
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      setCodexBusy(false);
+    }
+  };
+
+  const disconnectCodex = async () => {
+    setCodexBusy(true);
+    try {
+      setCodex(await api.codexDisconnect());
+      toast("已从 Codex 移除 Doubao2API");
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      setCodexBusy(false);
+    }
+  };
+
   const connectQoder = async () => {
     setQoderBusy(true);
     try {
       const q = await api.qoderConnect(pickedIds, qoderDefault);
       setQoder(q);
-      toast("Qoder 已接入；Qoder 正在运行的话重启后生效");
+      toast("Qoder 已接入；模型选择器约 1 分钟内自动刷新，无需重启");
     } catch (e) {
       toast(String(e));
     } finally {
@@ -208,95 +302,211 @@ export function ApiPage({
         </div>
       </div>
 
-      <div className="panel">
-        <div className="panel-title">
-          一键接入 Qoder
-          <span className={`chip ${qoder?.connected ? "ready" : "needs_login"}`}>
-            {!qoder?.detected
-              ? "未检测到 Qoder"
-              : qoder.connected
-                ? "已接入"
-                : qoder.stale
-                  ? "需重新接入"
-                  : "未接入"}
-          </span>
-        </div>
-        <p className="muted small">
-          写入 Qoder 的自定义模型（openai-compatible）。接入后在 Qoder 的模型选择里选
-          「Doubao2API」；Qoder 正在运行的话重启后生效。
-        </p>
-        {qoder?.paths.length ? (
-          <p className="muted small">配置文件：{qoder.paths.join("、")}</p>
-        ) : null}
-        {qoder?.detected ? (
+      <QuickConnectPanel
+        active={activeQc}
+        onActive={pickQcTab}
+        tabs={[
+          {
+            id: "qoder",
+            label: "Qoder 接入",
+            chip: (
+              <span className={`chip ${qoder?.connected ? "ready" : "needs_login"}`}>
+                {!qoder
+                  ? "未知"
+                  : !qoder.detected
+                    ? "未检测到 Qoder"
+                    : qoder.connected
+                      ? "已接入"
+                      : qoder.stale
+                        ? "需重新接入"
+                        : "未接入"}
+              </span>
+            ),
+          },
+          {
+            id: "codex",
+            label: "Codex 接入",
+            chip: (
+              <span className={`chip ${codex?.connected ? "ready" : "needs_login"}`}>
+                {!codex
+                  ? "未知"
+                  : !codex.found
+                    ? "未检测到 Codex"
+                    : codex.connected
+                      ? "已接入"
+                      : "未接入"}
+              </span>
+            ),
+          },
+        ]}
+      >
+        {activeQc === "qoder" ? (
           <>
-            <details>
-              <summary className="muted small">
-                选择要暴露的模型（{pickedIds.length}/{models.length}）
-              </summary>
-              <div className="row gap">
-                <button
-                  className="btn ghost"
-                  onClick={() => setPickedIds(models.map((m) => m.id))}
-                >
-                  全选
-                </button>
-                <button className="btn ghost" onClick={() => setPickedIds([])}>
-                  清空
-                </button>
-              </div>
-              <div className="model-list">
-                {models.map((m) => (
-                  <label className="model-row check" key={m.id}>
-                    <input
-                      type="checkbox"
-                      checked={pickedIds.includes(m.id)}
-                      onChange={() => togglePick(m.id)}
-                    />
-                    <code>{m.id}</code>
-                    <span className="muted small">{m.label}</span>
-                  </label>
-                ))}
-              </div>
-            </details>
-            <div className="kv">
-              <span>默认模型</span>
-              <select
-                className="input narrow"
-                value={qoderDefault}
-                onChange={(e) => setQoderDefault(e.target.value)}
-              >
-                {models
-                  .filter((m) => pickedIds.includes(m.id))
-                  .map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}（{m.label}）
-                    </option>
-                  ))}
-              </select>
-            </div>
-            <div className="row gap">
-              <button
-                className="btn primary"
-                disabled={qoderBusy || !settings.gateway_enabled || !pickedIds.length}
-                onClick={connectQoder}
-              >
-                {qoder?.connected ? "更新接入" : "一键接入"}
-              </button>
-              <button
-                className="btn ghost"
-                disabled={qoderBusy || (!qoder?.connected && !qoder?.stale)}
-                onClick={disconnectQoder}
-              >
-                断开
-              </button>
-              {!settings.gateway_enabled && (
-                <span className="muted small">先开启网关</span>
-              )}
-            </div>
+            <p className="muted small">
+              写入 Qoder 的自定义模型（openai-compatible）。接入后无需重启，在 Qoder 的模型选择器里选
+              「Doubao2API」即可；Qoder 的「设置 → 模型」页有启动缓存，不会即时刷新。
+            </p>
+            {qoder?.paths.length ? (
+              <p className="muted small">配置文件：{qoder.paths.join("、")}</p>
+            ) : null}
+            {qoder?.detected ? (
+              <>
+                <details>
+                  <summary className="muted small">
+                    选择要暴露的模型（{pickedIds.length}/{models.length}）
+                  </summary>
+                  <div className="row gap">
+                    <button
+                      className="btn ghost"
+                      onClick={() => setPickedIds(models.map((m) => m.id))}
+                    >
+                      全选
+                    </button>
+                    <button className="btn ghost" onClick={() => setPickedIds([])}>
+                      清空
+                    </button>
+                  </div>
+                  <div className="model-list">
+                    {models.map((m) => (
+                      <label className="model-row check" key={m.id}>
+                        <input
+                          type="checkbox"
+                          checked={pickedIds.includes(m.id)}
+                          onChange={() => togglePick(m.id)}
+                        />
+                        <code>{m.id}</code>
+                        <span className="muted small">{m.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </details>
+                <div className="kv">
+                  <span>默认模型</span>
+                  <select
+                    className="input narrow"
+                    value={qoderDefault}
+                    onChange={(e) => setQoderDefault(e.target.value)}
+                  >
+                    {models
+                      .filter((m) => pickedIds.includes(m.id))
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}（{m.label}）
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="row gap">
+                  <button
+                    className="btn primary"
+                    disabled={qoderBusy || !settings.gateway_enabled || !pickedIds.length}
+                    onClick={connectQoder}
+                  >
+                    {qoder?.connected ? "更新接入" : "一键接入"}
+                  </button>
+                  <button
+                    className="btn ghost"
+                    disabled={qoderBusy || (!qoder?.connected && !qoder?.stale)}
+                    onClick={disconnectQoder}
+                  >
+                    断开
+                  </button>
+                  {!settings.gateway_enabled && (
+                    <span className="muted small">先开启网关</span>
+                  )}
+                </div>
+              </>
+            ) : null}
           </>
-        ) : null}
-      </div>
+        ) : (
+          <>
+            <p className="muted small">
+              写入 Codex 的 config.toml，走 Responses 接口（/v1/responses）。接入后重启
+              Codex，在模型选择器里选对应模型即可。
+            </p>
+            {codex?.configPath ? (
+              <p className="muted small">配置文件：{codex.configPath}</p>
+            ) : null}
+            {codex?.connected && codex.baseUrl ? (
+              <p className="muted small">
+                当前 provider：{codex.model} → {codex.baseUrl}
+              </p>
+            ) : null}
+            <p className="muted small">
+              注意：豆包网页端只返回文本，没有工具调用能力，Codex 里的命令执行 / 文件编辑等
+              工具不会生效，只能当对话模型用。
+            </p>
+            {codex?.found ? (
+              <>
+                <details>
+                  <summary className="muted small">
+                    选择要暴露的模型（{codexPicked.length}/{models.length}）
+                  </summary>
+                  <div className="row gap">
+                    <button
+                      className="btn ghost"
+                      onClick={() => setCodexPicked(models.map((m) => m.id))}
+                    >
+                      全选
+                    </button>
+                    <button className="btn ghost" onClick={() => setCodexPicked([])}>
+                      清空
+                    </button>
+                  </div>
+                  <div className="model-list">
+                    {models.map((m) => (
+                      <label className="model-row check" key={m.id}>
+                        <input
+                          type="checkbox"
+                          checked={codexPicked.includes(m.id)}
+                          onChange={() => toggleCodexPick(m.id)}
+                        />
+                        <code>{m.id}</code>
+                        <span className="muted small">{m.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </details>
+                <div className="kv">
+                  <span>默认模型</span>
+                  <select
+                    className="input narrow"
+                    value={codexDefault}
+                    onChange={(e) => setCodexDefault(e.target.value)}
+                  >
+                    {models
+                      .filter((m) => codexPicked.includes(m.id))
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}（{m.label}）
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="row gap">
+                  <button
+                    className="btn primary"
+                    disabled={codexBusy || !settings.gateway_enabled || !codexPicked.length}
+                    onClick={connectCodex}
+                  >
+                    {codex?.connected ? "更新接入" : "一键接入"}
+                  </button>
+                  <button
+                    className="btn ghost"
+                    disabled={codexBusy || !codex?.connected}
+                    onClick={disconnectCodex}
+                  >
+                    断开
+                  </button>
+                  {!settings.gateway_enabled && (
+                    <span className="muted small">先开启网关</span>
+                  )}
+                </div>
+              </>
+            ) : null}
+          </>
+        )}
+      </QuickConnectPanel>
 
       <div className="panel">
         <div className="panel-title">连通性测试</div>

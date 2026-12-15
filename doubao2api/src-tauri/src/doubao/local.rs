@@ -1,6 +1,16 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_PC_VERSION: &str = "2.37.16";
+
+/// 本机豆包客户端的设备标识与版本（用于对齐桌面端签到请求指纹）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub install_id: String,
+    pub pc_version: String,
+}
+
 /// 从本机豆包客户端 Local State 里读到的账号。
 #[derive(Debug, Clone)]
 pub struct ImportedAccount {
@@ -32,6 +42,59 @@ pub fn user_data_dir() -> Result<PathBuf, String> {
     {
         Err("本机账号导入目前仅支持 Windows".to_string())
     }
+}
+
+/// 读取本机客户端的设备标识与版本；读不到时返回空字段，由调用方回退网页参数。
+pub fn device_info() -> DeviceInfo {
+    let Ok(dir) = user_data_dir() else {
+        return DeviceInfo::default();
+    };
+    device_info_in(&dir)
+}
+
+pub fn device_info_in(dir: &Path) -> DeviceInfo {
+    let mut out = DeviceInfo::default();
+    if let Ok(raw) = std::fs::read(dir.join("Local State")) {
+        if let Ok(root) = serde_json::from_slice::<Value>(&raw) {
+            if let Some(dev) = root.get("aha").and_then(|v| v.get("device")) {
+                out.device_id = dev
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                out.install_id = dev
+                    .get("install_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir.join("hot_fix")) {
+        let mut versions: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| has_semver_prefix(n))
+            .collect();
+        versions.sort();
+        if let Some(v) = versions.last() {
+            out.pc_version = v.clone();
+        }
+    }
+    if out.pc_version.is_empty() {
+        out.pc_version = DEFAULT_PC_VERSION.to_string();
+    }
+    out
+}
+
+fn has_semver_prefix(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    parts.len() >= 3
+        && parts[..3]
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// 读取 Local State 并解析出全部已登录账号。
@@ -279,6 +342,33 @@ mod tests {
     #[test]
     fn decodes_percent() {
         assert_eq!(percent_decode("a%3Ab%7Cc"), "a:b|c");
+    }
+
+    #[test]
+    fn reads_device_info_and_hotfix_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "doubao-dev-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("hot_fix").join("2.37.16")).unwrap();
+        std::fs::create_dir_all(dir.join("hot_fix").join("2.40.1")).unwrap();
+        std::fs::create_dir_all(dir.join("hot_fix").join("not-a-version")).unwrap();
+        std::fs::write(
+            dir.join("Local State"),
+            json!({"aha":{"device":{"device_id":"did-1","install_id":"iid-1"}}}).to_string(),
+        )
+        .unwrap();
+        let info = device_info_in(&dir);
+        assert_eq!(info.device_id, "did-1");
+        assert_eq!(info.install_id, "iid-1");
+        assert_eq!(info.pc_version, "2.40.1");
+        let empty = device_info_in(&dir.join("missing"));
+        assert!(empty.device_id.is_empty());
+        assert_eq!(empty.pc_version, DEFAULT_PC_VERSION);
+        assert!(has_semver_prefix("2.37.16"));
+        assert!(!has_semver_prefix("not-a-version"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

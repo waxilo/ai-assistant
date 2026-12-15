@@ -313,6 +313,30 @@ p {
   background: #eef8ff;
 }
 
+.chip.checkin.ok {
+  color: var(--ok);
+  border-color: #bfe6d3;
+  background: #ecfaf3;
+}
+
+.chip.checkin.already {
+  color: #0b6ea8;
+  border-color: #b8dcf0;
+  background: #eef8ff;
+}
+
+.chip.checkin.no_task {
+  color: var(--muted);
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.chip.checkin.fail {
+  color: var(--danger);
+  border-color: #f0c4c4;
+  background: #fff5f5;
+}
+
 .chip {
   padding: 2px 9px;
   border-radius: 999px;
@@ -414,6 +438,10 @@ p {
 
 .input.narrow {
   width: 180px;
+}
+
+.input.tiny {
+  width: 96px;
 }
 
 textarea.input {
@@ -710,4 +738,54 @@ details summary {
 .upd-line .upd-progress-text {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+/* ── 快捷接入：Codex / Qoder tab 切换 ──────────────────────── */
+.quick-connect {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tabbar {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  align-self: flex-start;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.tab:hover {
+  color: var(--text);
+}
+.tab.on {
+  background: var(--panel);
+  color: var(--primary);
+  border-color: var(--border);
+  box-shadow: 0 1px 2px rgba(27, 31, 42, 0.06);
+}
+.tab .chip {
+  font-weight: 500;
+  cursor: pointer;
+}
+.tab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
 }

@@ -1,6 +1,6 @@
 [package]
 name = "doubao2api"
-version = "0.1.1"
+version = "0.1.2"
 description = "Doubao2API：把豆包账号池转成 OpenAI 兼容 API"
 authors = ["waxilo"]
 edition = "2021"
@@ -20,6 +20,7 @@ tauri-plugin-single-instance = "2.4.4"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
@@ -30,6 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 base64 = "0.22"
 minisign-verify = "0.2"
+toml_edit = "0.25"
 
 [profile.release]
 panic = "abort"

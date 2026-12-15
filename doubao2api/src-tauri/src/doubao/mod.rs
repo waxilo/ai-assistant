@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod catalog;
+pub mod checkin;
 pub mod client;
 pub mod local;
 pub mod protocol;
@@ -36,6 +37,8 @@ pub struct State {
     pub accounts: Mutex<Vec<accounts::Account>>,
     pub gateway: Mutex<GatewayState>,
     pub rr: AtomicUsize,
+    /// 同一时刻只跑一轮签到（定时 / 启动 / 手动互斥）
+    pub checkin_lock: Mutex<()>,
 }
 
 impl State {
@@ -61,6 +64,7 @@ impl State {
             accounts: Mutex::new(list),
             gateway: Mutex::new(GatewayState::default()),
             rr: AtomicUsize::new(0),
+            checkin_lock: Mutex::new(()),
         }
     }
 
@@ -101,9 +105,10 @@ impl State {
                     if !it.membership.is_empty() {
                         a.membership = it.membership;
                     }
-                    if session_changed || a.status == "needs_login" {
+                    if session_changed {
                         a.status = "ready".into();
                         a.cooldown_until = 0;
+                        a.credits_error.clear();
                     }
                     updated += 1;
                 } else {
@@ -122,6 +127,7 @@ impl State {
                         plan: String::new(),
                         plan_active: false,
                         quota: None,
+                        checkin: None,
                         created_at: chrono::Local::now().to_rfc3339(),
                         last_ok_at: None,
                         status: "ready".into(),
@@ -180,8 +186,130 @@ pub fn note_success(state: &Arc<State>, id: &str) {
     let _ = accounts::save(&state.dir, &snapshot);
 }
 
-/// 刷新单个账号的积分。返回 Ok 表示写入成功（积分可能仍为 None）。
-pub fn refresh_credit(state: &Arc<State>, id: &str) -> Result<(), String> {
+fn is_login_expired_error(msg: &str) -> bool {
+    msg.contains("710012001")
+        || msg.contains("登录已过期")
+        || msg.contains("login invalid")
+        || msg.contains("session_expired")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewOutcome {
+    Alive,
+    Expired,
+    Error,
+}
+
+/// 用当前 sessionid 调豆包 token heartbeat 自动续签；服务端轮换凭证时写回。
+pub fn renew_account(state: &Arc<State>, id: &str) -> RenewOutcome {
+    let account = {
+        let accs = state.accounts.lock().unwrap();
+        accs.iter().find(|a| a.id == id).cloned()
+    };
+    let Some(account) = account else {
+        return RenewOutcome::Error;
+    };
+    if account.session_id.is_empty() {
+        return RenewOutcome::Expired;
+    }
+    match client::token_beat(&account.session_id) {
+        Ok(beat) => {
+            let mut rotated = false;
+            let snapshot = {
+                let mut accs = state.accounts.lock().unwrap();
+                let Some(a) = accs.iter_mut().find(|a| a.id == id) else {
+                    return RenewOutcome::Error;
+                };
+                let mut changed = false;
+                if let Some(sid) = beat.session_id {
+                    if a.session_id != sid {
+                        a.session_id = sid;
+                        rotated = true;
+                        changed = true;
+                    }
+                }
+                if a.status == "needs_login" {
+                    a.status = "ready".into();
+                    a.cooldown_until = 0;
+                    changed = true;
+                }
+                changed.then(|| accs.clone())
+            };
+            if let Some(snap) = snapshot {
+                let _ = accounts::save(&state.dir, &snap);
+            }
+            if rotated {
+                crate::logs::push(
+                    &state.dir,
+                    crate::logs::CAT_SYSTEM,
+                    &account.id,
+                    "自动续签：会话凭证已更新",
+                    true,
+                );
+            }
+            RenewOutcome::Alive
+        }
+        Err(client::BeatError::Expired(msg)) => {
+            let snapshot = {
+                let mut accs = state.accounts.lock().unwrap();
+                let Some(a) = accs.iter_mut().find(|a| a.id == id) else {
+                    return RenewOutcome::Expired;
+                };
+                let was = a.status.clone();
+                a.status = "needs_login".into();
+                (was != "needs_login").then(|| accs.clone())
+            };
+            if let Some(snap) = snapshot {
+                let _ = accounts::save(&state.dir, &snap);
+                crate::logs::push(
+                    &state.dir,
+                    crate::logs::CAT_SYSTEM,
+                    &account.id,
+                    &format!("自动续签失败：{msg}，请重新登录豆包客户端"),
+                    false,
+                );
+            }
+            RenewOutcome::Expired
+        }
+        Err(client::BeatError::Failed(_)) => RenewOutcome::Error,
+    }
+}
+
+/// 续签全部账号，返回 (有效, 已失效, 网络异常)。
+pub fn renew_all_sessions(state: &Arc<State>) -> (usize, usize, usize) {
+    let items: Vec<(String, String)> = state
+        .accounts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| (a.id.clone(), a.name.clone()))
+        .collect();
+    let (mut alive, mut expired_acc, mut error_acc) = (0, Vec::new(), Vec::new());
+    for (id, name) in items {
+        match renew_account(state, &id) {
+            RenewOutcome::Alive => alive += 1,
+            RenewOutcome::Expired => expired_acc.push((id, name)),
+            RenewOutcome::Error => error_acc.push((id, name)),
+        }
+    }
+    if !expired_acc.is_empty() || !error_acc.is_empty() {
+        crate::alerts::notify_renew_failures(state, &expired_acc, &error_acc);
+    }
+    (alive, expired_acc.len(), error_acc.len())
+}
+
+/// 后台自动续签：每 30 分钟同步一次本机豆包登录态并给全部账号续期。
+pub fn spawn_auto_renew(state: Arc<State>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+        // 用户可能在豆包客户端里重新登录或刷新了登录态，先同步再续签。
+        let _ = state.import_local();
+        renew_all_sessions(&state);
+    });
+}
+
+/// 刷新单个账号的积分。返回 Ok(true) 表示查到了积分或订阅套餐。
+pub fn refresh_credit(state: &Arc<State>, id: &str) -> Result<bool, String> {
     let account = {
         let accs = state.accounts.lock().unwrap();
         accs.iter().find(|a| a.id == id).cloned()
@@ -195,10 +323,11 @@ pub fn refresh_credit(state: &Arc<State>, id: &str) -> Result<(), String> {
     } else {
         None
     };
+    let mut fetched = false;
     let snapshot = {
         let mut accs = state.accounts.lock().unwrap();
         let Some(a) = accs.iter_mut().find(|a| a.id == id) else {
-            return Ok(());
+            return Ok(false);
         };
         match result {
             Ok(n) => {
@@ -207,14 +336,23 @@ pub fn refresh_credit(state: &Arc<State>, id: &str) -> Result<(), String> {
                 a.plan.clear();
                 a.plan_active = false;
                 a.quota = None;
+                if a.status == "needs_login" {
+                    a.status = "ready".into();
+                    a.cooldown_until = 0;
+                }
+                fetched = true;
             }
             Err(e) => {
                 a.credits = None;
+                if is_login_expired_error(&e) {
+                    a.status = "needs_login".into();
+                }
                 a.credits_error = e;
                 match plan {
                     Some(name) => {
                         a.plan = name;
                         a.plan_active = true;
+                        fetched = true;
                     }
                     None => {
                         a.plan.clear();
@@ -227,10 +365,10 @@ pub fn refresh_credit(state: &Arc<State>, id: &str) -> Result<(), String> {
         accs.clone()
     };
     let _ = accounts::save(&state.dir, &snapshot);
-    Ok(())
+    Ok(fetched)
 }
 
-/// 刷新全部账号积分，返回 (成功数, 总数)。
+/// 刷新全部账号积分，返回 (查到积分/套餐的账号数, 总数)。
 pub fn refresh_all_credits(state: &Arc<State>) -> (usize, usize) {
     let ids: Vec<String> = state
         .accounts
@@ -242,7 +380,7 @@ pub fn refresh_all_credits(state: &Arc<State>) -> (usize, usize) {
     let total = ids.len();
     let mut ok = 0;
     for id in ids {
-        if refresh_credit(state, &id).is_ok() {
+        if matches!(refresh_credit(state, &id), Ok(true)) {
             ok += 1;
         }
     }
@@ -362,6 +500,21 @@ mod tests {
             accs[0].cooldown_until = chrono::Utc::now().timestamp() + 60;
         }
         assert!(pick_account(&st).is_none());
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn merge_keeps_needs_login_when_session_is_unchanged() {
+        let st = temp_state();
+        st.merge(vec![imported("1", "a")]).unwrap();
+        {
+            let mut accs = st.accounts.lock().unwrap();
+            accs[0].status = "needs_login".into();
+        }
+        st.merge(vec![imported("1", "a")]).unwrap();
+        assert_eq!(st.accounts.lock().unwrap()[0].status, "needs_login");
+        st.merge(vec![imported("1", "a2")]).unwrap();
+        assert_eq!(st.accounts.lock().unwrap()[0].status, "ready");
         let _ = std::fs::remove_dir_all(&st.dir);
     }
 }

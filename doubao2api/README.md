@@ -19,6 +19,8 @@
       + 静默自动更新（默认每天 05:00，可在「设置」改时刻或关闭）；发布通道 `doubao2api-latest`
 - [x] 本机账号导入：启动自动同步 + 手动「从本机豆包导入」
 - [x] 多账号池：轮询选号、失败冷却、验证码/登录失效分类
+- [x] 自动续签：启动与运行中每 30 分钟调豆包 `passport/token/beat/web` 续期 sessionid，并同步本机登录态；已失效的账号需在豆包客户端重新登录
+- [x] 自动签到：账号页单个 / 全部签到；设置页可开「启动时签到」「每天定时签到」（时刻 + 随机时间窗，30 分钟内补签）
 - [x] 静默切号：同一请求最多试 3 个账号，首字节前失败自动换号重发
 - [x] 账号积分：卡片显示余额；订阅套餐账号显示实际可用额度（如 2,542）
 - [x] 网关：`/v1/models`、`/v1/chat/completions`（流式 + 非流式）、Key 鉴权
@@ -26,9 +28,12 @@
       启动时从网页刷新，失败用内置目录兜底
 - [x] 模型选择：OpenAI `model` 字段映射到豆包 `model_item_key` / 模式 / 推理档位
 - [x] 一键接入 Qoder：写入 `~/.qoder-cn/settings.json`（及 `~/.qoder`）的自定义 provider
+- [x] 一键接入 Codex：写入 `~/.codex/config.toml` 的自定义 provider（`wire_api = "responses"`）+ 模型目录
+- [x] 失败通知：签到 / 续签失败推送到自配 webhook（`GET ?message=…`）
+- [x] 开机自启动：随系统启动运行
+- [x] 日志筛选：按类别（系统 / 接口 / 签到 / 通知）与关键字搜索
 - [x] 真机探针：导入、对话、网关流式/非流式端到端
 - [ ] 图片 / 视频 / 音乐生成的真实端点与额度
-- [ ] `/v1/responses` 转换层
 
 ## 快速开始
 
@@ -61,6 +66,21 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 - 参数/格式类错误（`710020202`、400/413/422）不换号、也不冷却账号。
 - 登录失效、验证码、限流、5xx/网络错误都会换号；对应账号分别标为 `needs_login` / `captcha` / 冷却。
 
+## 自动签到
+
+「天天领额度」每日签到，与 workbuddy2api 同一套节奏策略：
+
+- 状态：`POST /alice/ug/campaign/v3/detail/`（body `{"campaign_group_code":"pc_incentive_task_mvp_v3"}`），
+  在 `data.tasks[]` 里找 `task_kind == "daily_signin"` 的 `daily_checkin`（`checked_in_today` / `continuous_days` / `reward.reward_amount`）。
+- 领取：`POST /alice/ug/campaign/landing/checkin`（body `{"scene":"pc_incentive_task_mvp_v3"}`）；
+  服务端幂等，重复领取返回 `idempotent: true`，按「今日已签」处理。
+- 请求带本机客户端设备指纹（Local State 的 `aha.device.device_id` / `install_id`、`aid=582478`、
+  `client_platform=pc_client`、`fp=verify_<device_id>`），与豆包桌面端签到请求一致；读不到设备信息时退回网页参数。
+- **只有个人账号有签到活动**：工作/企业账号返回 `710010702` 或没有 `daily_signin` 任务，记为「无签到活动」，
+  不当失败、不冷却账号；登录失效返回 `710012001`，账号标记为 `needs_login`。
+- 账号页每张卡有「签到」，右上角有「全部签到」；设置页可打开「启动时签到」和「每天定时签到」，
+  支持随机时间窗（错过后 30 分钟内补签）、批量账号随机间隔与顺序打乱。
+
 ## 一键接入 Qoder
 
 「API 接入」页底部有「一键接入 Qoder」：开启网关后勾选要暴露的模型、选默认模型，点「一键接入」，
@@ -74,7 +94,50 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 - 只增删自己那一条，其余 provider / 顶层键原样保留（保留原键序）；首次写入前把原文件备份为
   `<app-data>/qoder-cn-settings.bak.json` / `qoder-settings.bak.json`。
 - 网关端口或 Key 变了，页面会提示「需重新接入」，再点一次即可；关闭网关会自动把条目摘掉。
-- Qoder 正在运行的话，重启 Qoder 后生效。
+- 无需重启：Qoder 的模型选择器从 settings.json 热读取 provider（最长约 1 分钟自动刷新）；
+  但 Qoder 0.6.2 的「设置 → 模型」页会把 profile 清单缓存在主进程内存里，外部改写该文件不会即时刷新这个页面。
+
+## `/v1/responses` 与一键接入 Codex
+
+网关除了 `/v1/chat/completions`，还提供 OpenAI **Responses** 接口 `/v1/responses`
+（流式与非流式都有），用来喂 Codex 这类只认 `wire_api = "responses"` 的客户端。
+
+- 请求转换：`instructions` → system 消息；`input` 字符串 → user 消息；
+  `input` 数组里的 `message` / `function_call` / `function_call_output` 依次转成
+  system / assistant / user 文本；`reasoning` 与 `tools` 声明被丢弃。
+- 响应事件序列（`sequence_number` 从 0 连续递增）：
+  `response.created` → `response.in_progress` → `response.output_item.added` →
+  `response.content_part.added` → `response.output_text.delta`×N →
+  `response.output_text.done` → `response.content_part.done` →
+  `response.output_item.done` → `response.completed`；失败时终态是 `response.failed`。
+- 切号语义与 `/v1/chat/completions` 一致：首个内容增量前失败静默换号，已开始输出后失败走终态错误事件。
+
+「API 接入」页的「一键接入 Codex」：开启网关后勾选模型、选默认模型，点「一键接入」，
+即写入 `~/.codex/config.toml`（目录不存在时会提示未检测到 Codex）：
+
+- 写入 `[model_providers.doubao2api]`（`base_url = http://127.0.0.1:<port>/v1`、
+  `wire_api = "responses"`、`experimental_bearer_token` 写入网关 Key），
+  以及顶层 `model_provider` / `model_catalog_json` / `model`；
+- 模型目录写到 `~/.codex/doubao2api-model-catalog.json`（`model_catalog_json` 指向它）；
+- 同时把 `apps` / `tool_suggest` / `remote_plugin` 特性与 analytics 表置为关闭，
+  避免 Codex 自己去调没有工具能力的豆包上游；
+- 只增删自己那几处，其余配置原样保留；首次写入前把原文件备份为
+  `<app-data>/codex-config.bak.toml`，「断开」时按备份还原。
+
+**已知限制**：豆包网页端只返回文本，没有工具调用能力。Codex 里的命令执行 / 文件编辑
+等工具不会生效，只能当对话模型使用；历史里的 `function_call` 会被降级成普通文本。
+
+## 失败通知
+
+「设置」页的「失败通知」：填自配 webhook（`GET {webhook}?message=<URL 编码正文>`，
+带普通浏览器 UA，失败重试 3 次），只在**有需要人处理的失败**时推送：
+
+- 定时 / 启动自动签到失败 → 一条汇总（成功 / 已签 / 无活动计数 + 前 5 个失败明细）；
+- 手动签到失败 → 单账号一条；
+- 续签失效（登录态被服务端吊销、无法自动恢复）→ 汇总告警，按 key 冷却去重，
+  记账落盘 `alert_state.json`，跨重启有效。
+
+通知永远只是尽力而为：推送失败只写日志，不影响签到 / 续签主流程。
 
 ## 积分
 
@@ -141,11 +204,16 @@ cargo test --offline --lib -- --ignored --nocapture   # 读真实 Local State + 
 ```
 src-tauri/src/
   gateway/        # 对外 OpenAI 兼容网关（httpsrv + auth + 选号/冷却）
+    responses.rs  # /v1/responses 请求解析 + SSE 事件翻译
+  codex.rs        # 一键接入 Codex：写/摘 config.toml + 模型目录
+  notify.rs       # 失败告警：webhook 拼装、推送、告警正文
+  alerts.rs       # 续签失效告警：按 key 冷却去重
   doubao/
     local.rs      # 读本机 Local State → 多账号 sessionid + 昵称/头像/会员
-    client.rs     # 纯 HTTP：对话 SSE、积分/订阅额度、目录拉取
+    client.rs     # 纯 HTTP：对话 SSE、积分/订阅额度、自动续签、签到、目录拉取
     protocol.rs   # v2 请求体 / 安全参数 / 内置 21 模型目录 / 目录解析
     catalog.rs    # 动态模型目录：刷新、落盘缓存、兜底
+    checkin.rs    # 每日签到：单号/批量、随机间隔、定时调度与补签
     qoder.rs      # 一键接入 Qoder：写入/摘除自定义 provider
     sse.rs        # 增量类型（文本 / 思考 / 结束 / 错误）
     accounts.rs   # 账号持久化（sessionid 仅在本地，不下发前端）

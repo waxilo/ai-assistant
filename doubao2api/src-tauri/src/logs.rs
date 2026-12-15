@@ -10,6 +10,8 @@ const MAX_LOGS: usize = 500;
 
 pub const CAT_SYSTEM: &str = "system";
 pub const CAT_API: &str = "api";
+pub const CAT_CHECKIN: &str = "checkin";
+pub const CAT_NOTIFY: &str = "notify";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LogEntry {

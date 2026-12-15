@@ -3,12 +3,15 @@
 #![recursion_limit = "256"]
 
 mod accel;
+mod alerts;
 mod autoupdate;
+mod codex;
 mod commands;
 mod doubao;
 mod gateway;
 mod httpsrv;
 mod logs;
+mod notify;
 mod tray;
 
 use std::sync::Arc;
@@ -23,6 +26,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let state = Arc::new(doubao::State::load(dir));
@@ -48,10 +55,23 @@ pub fn run() {
             }
             app.manage(state.clone());
 
-            // 积分要发网络请求，放后台，不阻塞启动。
+            // 续签与积分要发网络请求，放后台，不阻塞启动。
             {
                 let st = state.clone();
                 std::thread::spawn(move || {
+                    let (alive, expired, error) = doubao::renew_all_sessions(&st);
+                    let total = alive + expired + error;
+                    if expired > 0 || error > 0 {
+                        logs::push(
+                            &st.dir,
+                            logs::CAT_SYSTEM,
+                            "",
+                            &format!(
+                                "启动自动续签：{alive}/{total} 有效，{expired} 个已失效，{error} 个未完成"
+                            ),
+                            expired == 0 && error == 0,
+                        );
+                    }
                     let (ok, total) = doubao::refresh_all_credits(&st);
                     logs::push(
                         &st.dir,
@@ -61,8 +81,13 @@ pub fn run() {
                         ok == total,
                     );
                     doubao::refresh_quota_pages(&st);
+                    doubao::checkin::auto_checkin_on_start(&st);
                 });
             }
+            // 运行期间定时同步本机登录态并自动续签。
+            doubao::spawn_auto_renew(state.clone());
+            // 每日定时自动签到（应用保持运行才会触发）。
+            doubao::checkin::spawn_scheduler(state.clone());
             // 模型目录（21 个模型）随网页下发，启动时刷新，失败用内置兜底。
             doubao::catalog::spawn_refresh(state.clone());
             // 对外 API 网关：按设置启停/换端口重绑。
@@ -86,16 +111,24 @@ pub fn run() {
             commands::get_accounts,
             commands::import_local_accounts,
             commands::refresh_credits,
+            commands::checkin_one,
+            commands::checkin_all,
             commands::remove_account,
             commands::test_account,
             commands::get_settings,
             commands::save_settings,
+            commands::test_notify,
+            commands::get_autostart,
+            commands::set_autostart,
             commands::gateway_status,
             commands::gateway_key_rotate,
             commands::chat_models,
             commands::qoder_status,
             commands::qoder_connect,
             commands::qoder_disconnect,
+            commands::codex_status,
+            commands::codex_connect,
+            commands::codex_disconnect,
             commands::debug_send,
             commands::get_logs,
             commands::clear_logs,

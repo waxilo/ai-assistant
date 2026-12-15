@@ -1,6 +1,7 @@
 //! 对外 OpenAI 兼容网关。上游是豆包网页协议的纯 HTTP SSE。
 
 mod auth;
+mod responses;
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -143,14 +144,7 @@ fn serve(mut stream: TcpStream, state: &Arc<State>) {
         ("POST", "/v1/chat/completions") => {
             chat(&mut stream, state, &req, &buf);
         }
-        ("POST", "/v1/responses") => respond_json(
-            &mut stream,
-            501,
-            &error_body(
-                "暂不支持 /v1/responses，请使用 /v1/chat/completions",
-                "not_implemented",
-            ),
-        ),
+        ("POST", "/v1/responses") => responses_api(&mut stream, state, &req, &buf),
         _ => respond_json(&mut stream, 404, &error_body("Not Found", "invalid_request_error")),
     }
 }
@@ -565,6 +559,294 @@ fn aggregate_chat(
     respond_json(stream, error_status(code), &error_body(&message, "upstream_error"));
 }
 
+/// `POST /v1/responses`：请求转成 Chat 消息，响应按 Responses 事件流输出。
+fn responses_api(
+    stream: &mut TcpStream,
+    state: &Arc<State>,
+    req: &Request,
+    buf: &[u8],
+) {
+    let parsed = match responses::parse_request(req.body(buf)) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_json(
+                stream,
+                400,
+                &error_body(&e, "invalid_request_error"),
+            );
+            return;
+        }
+    };
+    let settings = state.settings.lock().unwrap().clone();
+    let model = if parsed.model.trim().is_empty() {
+        settings.default_model.clone()
+    } else {
+        parsed.model.trim().to_string()
+    };
+    let messages = parsed.messages;
+    let prompt_tokens = responses::estimate_prompt_tokens(&messages);
+    if parsed.stream {
+        stream_responses(stream, state, &model, &messages, prompt_tokens);
+    } else {
+        aggregate_responses(stream, state, &model, &messages, prompt_tokens);
+    }
+}
+
+/// Responses 版流式：事件序列由 [`responses::Translate`] 生成，
+/// 首个内容到达前不写任何字节，失败才能静默换号。
+fn stream_responses(
+    stream: &mut TcpStream,
+    state: &Arc<State>,
+    model: &str,
+    messages: &[Value],
+    prompt_tokens: u64,
+) {
+    let mut ban: Vec<String> = Vec::new();
+    let mut last: Option<(i64, String)> = None;
+    let mut had_candidate = false;
+
+    for attempt in 0..FAILOVER_MAX_TRIES {
+        let Some(account) = doubao::pick_account_excluding(state, &ban) else {
+            break;
+        };
+        had_candidate = true;
+
+        let mut committed = false;
+        let mut aborted = false;
+        let mut failed = false;
+        let mut err_code = 0i64;
+        let mut err_msg = String::new();
+        let mut tr = responses::Translate::new(model, prompt_tokens);
+
+        let result = client::chat_account(&account, model, messages, &mut |d| {
+            if aborted {
+                return;
+            }
+            match d {
+                Delta::Error { code, message } => {
+                    failed = true;
+                    err_code = code;
+                    err_msg = message.clone();
+                }
+                Delta::End => {}
+                _ => {
+                    let mut chunk = String::new();
+                    responses::feed(&mut tr, d, &mut chunk);
+                    if chunk.is_empty() {
+                        return;
+                    }
+                    if !committed {
+                        if httpsrv::write_head(
+                            stream,
+                            200,
+                            "text/event-stream",
+                            &[("X-Accel-Buffering".to_string(), "no".to_string())],
+                        )
+                        .is_err()
+                        {
+                            aborted = true;
+                            return;
+                        }
+                        committed = true;
+                    }
+                    if httpsrv::write_chunk(stream, chunk.as_bytes()).is_err() {
+                        aborted = true;
+                        return;
+                    }
+                }
+            }
+        });
+        if let Err(e) = result {
+            failed = true;
+            err_code = 0;
+            err_msg = e;
+        }
+        if aborted {
+            return;
+        }
+
+        if committed {
+            if failed {
+                doubao::note_failure(state, &account.id, err_code, &err_msg);
+                logs::push(
+                    &state.dir,
+                    logs::CAT_API,
+                    &account.name,
+                    &format!(
+                        "{model} Responses 流式中途失败：{}",
+                        err_msg.chars().take(200).collect::<String>()
+                    ),
+                    false,
+                );
+                let mut tail = String::new();
+                tr.fail(&mut tail, &err_msg, err_code);
+                let _ = httpsrv::write_chunk(stream, tail.as_bytes());
+            } else {
+                doubao::note_success(state, &account.id);
+                logs::push(
+                    &state.dir,
+                    logs::CAT_API,
+                    &account.name,
+                    &format!("{model} Responses 流式完成"),
+                    true,
+                );
+                let mut tail = String::new();
+                tr.finish(&mut tail);
+                let _ = httpsrv::write_chunk(stream, tail.as_bytes());
+            }
+            let _ = httpsrv::write_chunk_end(stream);
+            return;
+        }
+
+        if !failed {
+            err_msg = "上游没有返回内容".to_string();
+        }
+        doubao::note_failure(state, &account.id, err_code, &err_msg);
+        let retry = worth_retry(err_code, &err_msg) && attempt + 1 < FAILOVER_MAX_TRIES;
+        logs::push(
+            &state.dir,
+            logs::CAT_API,
+            &account.name,
+            &format!(
+                "{model} Responses 失败：{}（{}）",
+                err_msg.chars().take(200).collect::<String>(),
+                if retry { "换号重发" } else { "回给客户端" }
+            ),
+            false,
+        );
+        last = Some((err_code, err_msg));
+        if !retry {
+            break;
+        }
+        ban.push(account.id.clone());
+    }
+
+    if !had_candidate {
+        respond_json(
+            stream,
+            503,
+            &error_body("没有可用账号（未导入 / 未登录 / 全部冷却）", "insufficient_quota"),
+        );
+        return;
+    }
+    let (code, msg) = last.unwrap_or((0, "没有可用账号".to_string()));
+    respond_json(stream, error_status(code), &error_body(&msg, "upstream_error"));
+}
+
+/// Responses 版非流式：聚合成一个 `response` 对象返回。
+fn aggregate_responses(
+    stream: &mut TcpStream,
+    state: &Arc<State>,
+    model: &str,
+    messages: &[Value],
+    prompt_tokens: u64,
+) {
+    let mut ban: Vec<String> = Vec::new();
+    let mut last: Option<(i64, String)> = None;
+    let mut had_candidate = false;
+
+    for attempt in 0..FAILOVER_MAX_TRIES {
+        let Some(account) = doubao::pick_account_excluding(state, &ban) else {
+            break;
+        };
+        had_candidate = true;
+
+        let mut tr = responses::Translate::new(model, prompt_tokens);
+        let mut scratch = String::new();
+        let mut error: Option<(i64, String)> = None;
+
+        let result = client::chat_account(&account, model, messages, &mut |d| match d {
+            Delta::Error { code, message } => {
+                if error.is_none() {
+                    error = Some((code, message));
+                }
+            }
+            Delta::End => {}
+            _ => responses::feed(&mut tr, d, &mut scratch),
+        });
+        if let Err(e) = result {
+            if error.is_none() {
+                error = Some((0, e));
+            }
+        }
+        let has_content = tr.has_content();
+
+        if let Some((code, message)) = error {
+            doubao::note_failure(state, &account.id, code, &message);
+            let retry = !has_content && worth_retry(code, &message) && attempt + 1 < FAILOVER_MAX_TRIES;
+            logs::push(
+                &state.dir,
+                logs::CAT_API,
+                &account.name,
+                &format!(
+                    "{model} Responses 失败：{}（{}）",
+                    message.chars().take(200).collect::<String>(),
+                    if retry { "换号重发" } else { "回给客户端" }
+                ),
+                false,
+            );
+            last = Some((code, message));
+            if retry {
+                ban.push(account.id.clone());
+                continue;
+            }
+            let (code, message) = last.clone().unwrap();
+            respond_json(stream, error_status(code), &error_body(&message, "upstream_error"));
+            return;
+        }
+
+        if !has_content {
+            doubao::note_failure(state, &account.id, 0, "上游没有返回内容");
+            let retry = attempt + 1 < FAILOVER_MAX_TRIES;
+            logs::push(
+                &state.dir,
+                logs::CAT_API,
+                &account.name,
+                &format!(
+                    "{model} Responses 没有返回内容（{}）",
+                    if retry { "换号重发" } else { "回给客户端" }
+                ),
+                false,
+            );
+            last = Some((0, "上游没有返回内容".to_string()));
+            if retry {
+                ban.push(account.id.clone());
+                continue;
+            }
+            respond_json(stream, 502, &error_body("上游没有返回内容", "upstream_error"));
+            return;
+        }
+
+        doubao::note_success(state, &account.id);
+        logs::push(
+            &state.dir,
+            logs::CAT_API,
+            &account.name,
+            &format!("{model} Responses 完成"),
+            true,
+        );
+        let mut tail = String::new();
+        tr.finish(&mut tail);
+        let body = tr
+            .final_response()
+            .cloned()
+            .unwrap_or_else(|| json!({"status": "completed"}));
+        respond_json(stream, 200, &body);
+        return;
+    }
+
+    if !had_candidate {
+        respond_json(
+            stream,
+            503,
+            &error_body("没有可用账号（未导入 / 未登录 / 全部冷却）", "insufficient_quota"),
+        );
+        return;
+    }
+    let (code, message) = last.unwrap_or((0, "没有可用账号".to_string()));
+    respond_json(stream, error_status(code), &error_body(&message, "upstream_error"));
+}
+
 fn error_body(message: &str, kind: &str) -> Value {
     json!({"error": {"message": message, "type": kind}})
 }
@@ -593,6 +875,11 @@ mod tests {
 
     /// 在回环连接上跑一次真实网关请求，返回原始 HTTP 响应。
     fn roundtrip(st: &Arc<State>, body: &str) -> String {
+        roundtrip_path(st, "/v1/chat/completions", body)
+    }
+
+    /// 同上，但指定请求路径（Responses 接口用）。
+    fn roundtrip_path(st: &Arc<State>, path: &str, body: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let st2 = st.clone();
@@ -605,7 +892,7 @@ mod tests {
         c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
         let key = st.settings.lock().unwrap().gateway_api_key.clone();
         let req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\n\
              Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -711,6 +998,48 @@ mod tests {
         assert!(raw.contains("chat.completion.chunk"), "{}", &raw[..raw.len().min(300)]);
         assert!(raw.contains("[DONE]"));
         assert!(!raw.contains("upstream_error"), "{}", &raw[..raw.len().min(300)]);
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    #[ignore = "真实调用豆包上游"]
+    fn real_responses_non_stream() {
+        let st = live_state();
+        let raw = roundtrip_path(
+            &st,
+            "/v1/responses",
+            r#"{"model":"doubao","input":"只回复两个字：正常"}"#,
+        );
+        assert!(raw.starts_with("HTTP/1.1 200"), "{}", &raw[..raw.len().min(300)]);
+        let v: Value = serde_json::from_str(body_of(&raw)).expect("JSON 响应");
+        assert_eq!(v["object"], "response");
+        assert_eq!(v["status"], "completed");
+        let text = v["output"][0]["content"][0]["text"].as_str().unwrap_or("");
+        eprintln!("responses non-stream text={text}");
+        assert!(!text.is_empty(), "{}", &raw[..raw.len().min(600)]);
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    #[ignore = "真实调用豆包上游"]
+    fn real_responses_stream() {
+        let st = live_state();
+        let raw = roundtrip_path(
+            &st,
+            "/v1/responses",
+            r#"{"model":"doubao","stream":true,"input":"只回复两个字：正常"}"#,
+        );
+        assert!(raw.starts_with("HTTP/1.1 200"), "{}", &raw[..raw.len().min(300)]);
+        for ev in [
+            "response.created",
+            "response.output_item.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.completed",
+        ] {
+            assert!(raw.contains(ev), "缺少事件 {ev}：{}", &raw[..raw.len().min(600)]);
+        }
+        assert!(!raw.contains("response.failed"), "{}", &raw[..raw.len().min(600)]);
         let _ = std::fs::remove_dir_all(&st.dir);
     }
 }

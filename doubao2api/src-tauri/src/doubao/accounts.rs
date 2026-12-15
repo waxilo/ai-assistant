@@ -10,6 +10,34 @@ use std::path::{Path, PathBuf};
 
 const ACCOUNTS_FILE: &str = "accounts.json";
 
+/// 最近一次签到结果（用于前端展示与落盘）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CheckinRecord {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub already: bool,
+    /// 工作/企业账号没有签到活动（不是失败，也不冷却账号）
+    #[serde(default)]
+    pub no_task: bool,
+    #[serde(default)]
+    pub message: String,
+    /// 本次签到获得的额度
+    #[serde(default)]
+    pub credit: Option<i64>,
+    #[serde(default)]
+    pub continuous_days: Option<i64>,
+    /// 活动内累计获得额度
+    #[serde(default)]
+    pub total_amount: Option<i64>,
+    /// 本机时间 `YYYY-MM-DD HH:MM:SS`
+    #[serde(default)]
+    pub at: String,
+    /// 归属日期（本机 `YYYY-MM-DD`），用于判断「今天签没签」
+    #[serde(default)]
+    pub day: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
     pub id: String,
@@ -41,6 +69,8 @@ pub struct Account {
     /// 订阅额度总量（会员页「可用额度」，不按积分计费）
     #[serde(default)]
     pub quota: Option<i64>,
+    #[serde(default)]
+    pub checkin: Option<CheckinRecord>,
     pub created_at: String,
     pub last_ok_at: Option<String>,
     /// ready / needs_login / captcha
@@ -64,6 +94,9 @@ pub struct AccountView {
     pub plan: String,
     pub plan_active: bool,
     pub quota: Option<i64>,
+    pub checkin: Option<CheckinRecord>,
+    /// 最近一次签到记录是否属于今天（本机时间）
+    pub checkin_today: bool,
     pub created_at: String,
     pub last_ok_at: Option<String>,
     pub status: String,
@@ -72,6 +105,12 @@ pub struct AccountView {
 
 impl From<&Account> for AccountView {
     fn from(a: &Account) -> Self {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let checkin_today = a
+            .checkin
+            .as_ref()
+            .map(|r| r.day == today)
+            .unwrap_or(false);
         Self {
             id: a.id.clone(),
             name: a.name.clone(),
@@ -85,6 +124,8 @@ impl From<&Account> for AccountView {
             plan: a.plan.clone(),
             plan_active: a.plan_active,
             quota: a.quota,
+            checkin: a.checkin.clone(),
+            checkin_today,
             created_at: a.created_at.clone(),
             last_ok_at: a.last_ok_at.clone(),
             status: a.status.clone(),

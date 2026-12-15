@@ -257,6 +257,7 @@ export default function App() {
               updateBusy={updateBusy}
               onRunUpdate={() => void runUpdate()}
               updateVersion={updateNotice?.version ?? null}
+              toast={setToast}
             />
           )}
         </main>

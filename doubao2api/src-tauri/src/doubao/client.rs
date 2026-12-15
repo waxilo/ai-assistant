@@ -5,6 +5,7 @@
 
 use crate::doubao::accounts::Account;
 use crate::doubao::catalog;
+use crate::doubao::local::{self, DeviceInfo};
 use crate::doubao::protocol;
 use crate::doubao::sse::Delta;
 use serde_json::Value;
@@ -17,6 +18,14 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 const CREDIT_URL: &str =
     "https://www.doubao.com/commerce/benefit_supply/credit/get_credit_num_optional_tasks";
 const SUBSCRIPTION_URL: &str = "https://www.doubao.com/alice/commerce/sale/subscription/list/";
+const TOKEN_BEAT_URL: &str = "https://accounts.doubao.com/passport/token/beat/web/";
+const CHECKIN_DETAIL_URL: &str = "https://www.doubao.com/alice/ug/campaign/v3/detail/";
+const CHECKIN_CLAIM_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin";
+const CHECKIN_CAMPAIGN_GROUP: &str = "pc_incentive_task_mvp_v3";
+const LOGIN_INVALID_CODE: i64 = 710012001;
+const NO_ACTIVITY_OR_RISK_CODE: i64 = 710010702;
+const CHECKIN_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DoubaoDesktop/2.32.6 Chrome/147.0.7727.149 Safari/537.36";
+const CHECKIN_DESKTOP_UA_PREFIX: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/";
 
 fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
@@ -262,6 +271,437 @@ pub fn chat_once_account(
         Delta::End => {}
     })?;
     Ok(out)
+}
+
+/// 续签失败的两类：会话已被服务端判定过期，或网络/响应异常。
+#[derive(Debug, PartialEq)]
+pub enum BeatError {
+    Expired(String),
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub struct BeatResult {
+    /// 服务端轮换了 sessionid 时带回新值。
+    pub session_id: Option<String>,
+}
+
+fn is_session_expired_code(code: i64, name: &str) -> bool {
+    code == 401 || name == "session_expired"
+}
+
+fn parse_beat(v: &Value) -> Result<(), BeatError> {
+    let code = v
+        .pointer("/data/error_code")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let name = v
+        .pointer("/data/error_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if code == 0 && !is_session_expired_code(code, name) {
+        return Ok(());
+    }
+    let desc = v
+        .pointer("/data/description")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let msg = if desc.is_empty() {
+        format!("续签失败（{code}）")
+    } else {
+        format!("{desc}（{code}）")
+    };
+    if is_session_expired_code(code, name) {
+        Err(BeatError::Expired(msg))
+    } else {
+        Err(BeatError::Failed(msg))
+    }
+}
+
+fn cookie_from_set_cookie(lines: &[String], name: &str) -> Option<String> {
+    for line in lines {
+        let first = line.split(';').next().unwrap_or("");
+        let Some((k, v)) = first.split_once('=') else {
+            continue;
+        };
+        if k.trim() == name {
+            let val = v.trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 会话心跳/自动续签：调 passport token beat，刷新 cookie 有效期；
+/// 若服务端轮换了 sessionid 就返回新值。
+pub fn token_beat(session_id: &str) -> Result<BeatResult, BeatError> {
+    let ts = chrono::Utc::now().timestamp();
+    let url = format!(
+        "{TOKEN_BEAT_URL}?passport_jssdk_version=3.1.6&passport_jssdk_type=normal\
+         &is_from_ttaccountsdk=1&aid=582478&language=zh&account_app_language=zh-CN\
+         &ts={ts}&scene=boot&account_sdk_source=web"
+    );
+    let resp = client()
+        .get(&url)
+        .header("accept", "application/json, text/plain, */*")
+        .header("origin", "https://www.doubao.com")
+        .header("referer", "https://www.doubao.com/")
+        .header("user-agent", UA)
+        .header("cookie", format!("sessionid={session_id}"))
+        .send()
+        .map_err(|e| BeatError::Failed(format!("续签请求失败：{e}")))?;
+    let status = resp.status();
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(String::from))
+        .collect();
+    let text = resp
+        .text()
+        .map_err(|e| BeatError::Failed(format!("读取续签响应失败：{e}")))?;
+    if !status.is_success() {
+        return Err(BeatError::Failed(format!("HTTP {}", status.as_u16())));
+    }
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| BeatError::Failed(format!("续签响应不是 JSON：{e}")))?;
+    parse_beat(&v)?;
+    let rotated = cookie_from_set_cookie(&cookies, "sessionid").filter(|s| s != session_id);
+    Ok(BeatResult { session_id: rotated })
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 每个账号派生的稳定网页标识（纯数字，账号之间不同）。
+fn device_ids_for(seed: &str) -> (String, String) {
+    let a = fnv1a64(format!("doubao-dev:{seed}:a").as_bytes()).to_be_bytes();
+    let b = fnv1a64(format!("doubao-dev:{seed}:b").as_bytes()).to_be_bytes();
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a);
+    bytes[8..].copy_from_slice(&b);
+    let web_id = format!(
+        "76{}",
+        bytes[..8]
+            .iter()
+            .map(|b| (b % 10).to_string())
+            .collect::<String>()
+    );
+    let digits: String = bytes[8..].iter().map(|b| (b % 10).to_string()).collect();
+    let tea_uuid = format!("{digits:7<16}");
+    (web_id, tea_uuid)
+}
+
+fn checkin_url(base: &str, account: &Account, device: &DeviceInfo) -> String {
+    let seed = if account.user_id.trim().is_empty() {
+        account.id.as_str()
+    } else {
+        account.user_id.as_str()
+    };
+    let (web_id, tea_uuid) = device_ids_for(seed);
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if !device.device_id.is_empty() {
+        let pc_version = if device.pc_version.is_empty() {
+            local::DEFAULT_PC_VERSION
+        } else {
+            device.pc_version.as_str()
+        };
+        let fp = format!("verify_{}", device.device_id);
+        let pairs = [
+            ("version_code", "20800"),
+            ("language", "zh"),
+            ("device_platform", "web"),
+            ("doubao_device_platform", "desktop"),
+            ("aid", "582478"),
+            ("os", "windows"),
+            ("real_aid", "582478"),
+            ("pkg_type", "release_version"),
+            ("device_id", device.device_id.as_str()),
+            ("pc_version", pc_version),
+            ("doubao_pc_version", pc_version),
+            ("web_id", web_id.as_str()),
+            ("tea_uuid", device.device_id.as_str()),
+            ("region", "CN"),
+            ("sys_region", "CN"),
+            ("samantha_web", "1"),
+            ("web_platform", "desktop"),
+            ("use-olympus-account", "1"),
+            ("runtime", "web"),
+            ("runtime_version", "3.47.0"),
+            ("client_platform", "pc_client"),
+            ("channel", "win"),
+            ("fp", fp.as_str()),
+        ];
+        for (k, v) in pairs {
+            params.push((k, v.to_string()));
+        }
+        if !device.install_id.is_empty() {
+            params.push(("iid", device.install_id.clone()));
+        }
+    } else {
+        let pairs = [
+            ("version_code", "20800"),
+            ("language", "zh"),
+            ("device_platform", "web"),
+            ("doubao_device_platform", "web"),
+            ("aid", "497858"),
+            ("real_aid", "497858"),
+            ("pkg_type", "release_version"),
+            ("pc_version", "2.32.6"),
+            ("doubao_pc_version", "5.72.66"),
+            ("samantha_web", "1"),
+            ("web_platform", "desktop"),
+            ("use-olympus-account", "1"),
+            ("web_tab_id", "0"),
+            ("web_id", web_id.as_str()),
+            ("tea_uuid", tea_uuid.as_str()),
+            ("device_id", ""),
+            ("region", ""),
+            ("sys_region", ""),
+        ];
+        for (k, v) in pairs {
+            params.push((k, v.to_string()));
+        }
+    }
+    let mut url = reqwest::Url::parse(base).expect("valid checkin url");
+    {
+        let mut q = url.query_pairs_mut();
+        for (k, v) in params {
+            q.append_pair(k, &v);
+        }
+    }
+    url.to_string()
+}
+
+fn post_checkin_json(
+    base: &str,
+    session_id: &str,
+    account: &Account,
+    body: Value,
+) -> Result<Value, String> {
+    let device = local::device_info();
+    let url = checkin_url(base, account, &device);
+    let ua = if device.device_id.is_empty() {
+        CHECKIN_WEB_UA.to_string()
+    } else {
+        let pc_version = if device.pc_version.is_empty() {
+            local::DEFAULT_PC_VERSION
+        } else {
+            device.pc_version.as_str()
+        };
+        format!("{CHECKIN_DESKTOP_UA_PREFIX}{pc_version}")
+    };
+    let resp = client()
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/plain, */*")
+        .header("origin", "https://www.doubao.com")
+        .header("referer", "https://www.doubao.com/pc/agent-explore")
+        .header("user-agent", ua)
+        .header("agw-js-conv", "str")
+        .header("cookie", format!("sessionid={session_id}"))
+        .json(&body)
+        .send()
+        .map_err(|e| format!("请求签到接口失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().map_err(|e| format!("读取签到响应失败：{e}"))?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if !status.is_success() {
+                Err(format!("HTTP {}", status.as_u16()))
+            } else {
+                Err(format!("签到响应不是 JSON：{e}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckinError {
+    LoginInvalid(String),
+    NoTask(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckinStatus {
+    pub checked_in_today: bool,
+    pub continuous_days: i64,
+    pub reward_amount: i64,
+    pub total_amount: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Signed {
+        reward_amount: Option<i64>,
+        continuous_days: Option<i64>,
+    },
+    Already,
+}
+
+fn response_message(v: &Value, code: i64) -> String {
+    let msg = v
+        .get("msg")
+        .or_else(|| v.get("message"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    if msg.is_empty() {
+        format!("code {code}")
+    } else {
+        format!("{msg}（{code}）")
+    }
+}
+
+fn parse_checkin_detail(v: &Value) -> Result<CheckinStatus, CheckinError> {
+    let code = v.get("code").and_then(as_i64).unwrap_or(0);
+    if code == LOGIN_INVALID_CODE {
+        return Err(CheckinError::LoginInvalid(response_message(v, code)));
+    }
+    if code == NO_ACTIVITY_OR_RISK_CODE {
+        return Err(CheckinError::NoTask(format!(
+            "当前账号没有可领的签到活动（{code}）"
+        )));
+    }
+    if code != 0 {
+        return Err(CheckinError::Failed(format!(
+            "任务面板返回异常：{}",
+            response_message(v, code)
+        )));
+    }
+    let tasks = v
+        .pointer("/data/tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let daily = |t: &Value| {
+        t.get("task_kind").and_then(Value::as_str) == Some("daily_signin")
+            || t.get("taskId").and_then(Value::as_str) == Some("daily_signin")
+            || t.get("campaignCode").and_then(Value::as_str) == Some("daily_signin")
+    };
+    let Some(task) = tasks.iter().find(|t| daily(t)) else {
+        let kinds: Vec<String> = tasks
+            .iter()
+            .filter_map(|t| {
+                t.get("task_kind")
+                    .or_else(|| t.get("taskId"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .collect();
+        let extra = if kinds.is_empty() {
+            String::new()
+        } else {
+            format!("（现有任务：{}）", kinds.join("/"))
+        };
+        return Err(CheckinError::NoTask(format!(
+            "当前账号没有「每日签到」任务{extra}"
+        )));
+    };
+    let c = task.get("daily_checkin").cloned().unwrap_or(Value::Null);
+    Ok(CheckinStatus {
+        checked_in_today: c
+            .get("checked_in_today")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        continuous_days: c.get("continuous_days").and_then(as_i64).unwrap_or(0),
+        reward_amount: c
+            .pointer("/reward/reward_amount")
+            .and_then(as_i64)
+            .unwrap_or(0),
+        total_amount: v
+            .pointer("/data/progress/total_amount")
+            .and_then(as_i64)
+            .unwrap_or(0),
+    })
+}
+
+fn parse_checkin_claim(v: &Value) -> Result<ClaimOutcome, CheckinError> {
+    let code = v.get("code").and_then(as_i64).unwrap_or(0);
+    if code == LOGIN_INVALID_CODE {
+        return Err(CheckinError::LoginInvalid(response_message(v, code)));
+    }
+    if code == NO_ACTIVITY_OR_RISK_CODE {
+        return Err(CheckinError::NoTask(
+            "当前账号没有可领的签到活动，或触发临时风控（710010702）".to_string(),
+        ));
+    }
+    if code != 0 {
+        return Err(CheckinError::Failed(format!(
+            "签到失败：{}",
+            response_message(v, code)
+        )));
+    }
+    let d = v.get("data").cloned().unwrap_or(Value::Null);
+    let idempotent = d.get("idempotent").and_then(Value::as_bool) == Some(true);
+    if let Some(biz) = d.get("biz_error").filter(|x| !x.is_null()) {
+        let bcode = biz
+            .get("code")
+            .map(|c| match c {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        if bcode == "4" || idempotent {
+            return Ok(ClaimOutcome::Already);
+        }
+        if bcode != "0" && bcode != "6" {
+            let msg = biz
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("领取未成功");
+            return Err(CheckinError::Failed(format!("{msg}（code {bcode}）")));
+        }
+    }
+    if idempotent {
+        return Ok(ClaimOutcome::Already);
+    }
+    if d.get("checked_in").and_then(Value::as_bool) == Some(false) {
+        return Err(CheckinError::Failed(
+            "豆包未确认签到完成，请稍后重试".to_string(),
+        ));
+    }
+    Ok(ClaimOutcome::Signed {
+        reward_amount: d.get("reward_amount").and_then(as_i64),
+        continuous_days: d.get("continuous_days").and_then(as_i64),
+    })
+}
+
+/// 查询「每日签到」状态（含今天是否已签、连续天数、奖励额度）。
+pub fn fetch_checkin_status(
+    session_id: &str,
+    account: &Account,
+) -> Result<CheckinStatus, CheckinError> {
+    let v = post_checkin_json(
+        CHECKIN_DETAIL_URL,
+        session_id,
+        account,
+        serde_json::json!({"campaign_group_code": CHECKIN_CAMPAIGN_GROUP}),
+    )
+    .map_err(CheckinError::Failed)?;
+    parse_checkin_detail(&v)
+}
+
+/// 领取今日签到奖励（服务端幂等；已签过返回 `Already`）。
+pub fn claim_checkin(session_id: &str, account: &Account) -> Result<ClaimOutcome, CheckinError> {
+    let v = post_checkin_json(
+        CHECKIN_CLAIM_URL,
+        session_id,
+        account,
+        serde_json::json!({"scene": CHECKIN_CAMPAIGN_GROUP}),
+    )
+    .map_err(CheckinError::Failed)?;
+    parse_checkin_claim(&v)
 }
 
 /// 查询账号积分余额（只带 sessionid）。
@@ -632,6 +1072,51 @@ data: {"error_code":710012000,"error_msg":"user invalid"}"#;
     }
 
     #[test]
+    fn parses_beat_success_and_expired() {
+        let ok = serde_json::json!({"data":{"error_code":0,"error_name":"success","description":""},"message":"success"});
+        assert_eq!(parse_beat(&ok), Ok(()));
+        let expired = serde_json::json!({"data":{"error_code":401,"error_name":"session_expired","description":"会话过期，请重新登录"},"message":"error"});
+        match parse_beat(&expired) {
+            Err(BeatError::Expired(msg)) => assert!(msg.contains("会话过期")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let other = serde_json::json!({"data":{"error_code":500,"error_name":"internal","description":"异常"}});
+        assert!(matches!(parse_beat(&other), Err(BeatError::Failed(_))));
+    }
+
+    #[test]
+    fn reads_rotated_session_cookie() {
+        let lines = vec![
+            "uid_tt=abc; Path=/; Domain=doubao.com".to_string(),
+            "sessionid=new-sid; Path=/; Domain=doubao.com; HttpOnly".to_string(),
+            "sessionid_ss=other; Path=/; Secure".to_string(),
+        ];
+        assert_eq!(
+            cookie_from_set_cookie(&lines, "sessionid").as_deref(),
+            Some("new-sid")
+        );
+    }
+
+    #[test]
+    #[ignore = "真实调用豆包上游"]
+    fn real_token_beat_roundtrip() {
+        let dir = crate::doubao::local::user_data_dir().expect("豆包客户端目录");
+        let accs = crate::doubao::local::scan_dir(&dir).expect("解析账号");
+        let mut alive = 0;
+        for a in &accs {
+            match token_beat(&a.session_id) {
+                Ok(_) => {
+                    alive += 1;
+                    eprintln!("uid={} beat=ok", a.user_id);
+                }
+                Err(BeatError::Expired(e)) => eprintln!("uid={} beat=expired {e}", a.user_id),
+                Err(BeatError::Failed(e)) => eprintln!("uid={} beat=failed {e}", a.user_id),
+            }
+        }
+        assert!(alive > 0, "至少一个账号应续签成功");
+    }
+
+    #[test]
     #[ignore = "真实调用豆包上游"]
     fn real_credit_roundtrip() {
         let dir = crate::doubao::local::user_data_dir().expect("豆包客户端目录");
@@ -723,6 +1208,211 @@ data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_typ
         assert_eq!(parse_quota_overview(&v), Some(2542));
         let v: Value = serde_json::from_str(r#"{"data":{}}"#).unwrap();
         assert_eq!(parse_quota_overview(&v), None);
+    }
+
+    #[test]
+    fn parses_checkin_detail_states() {
+        let signed = serde_json::json!({
+            "code": 0,
+            "data": {
+                "tasks": [
+                    {"task_kind": "chat_activity"},
+                    {"task_kind": "daily_signin", "daily_checkin": {
+                        "checked_in_today": true,
+                        "continuous_days": 3,
+                        "reward": {"reward_amount": 200}
+                    }}
+                ],
+                "progress": {"total_amount": 600}
+            }
+        });
+        let st = parse_checkin_detail(&signed).unwrap();
+        assert!(st.checked_in_today);
+        assert_eq!(st.continuous_days, 3);
+        assert_eq!(st.reward_amount, 200);
+        assert_eq!(st.total_amount, 600);
+
+        let pending = serde_json::json!({
+            "code": 0,
+            "data": {"tasks": [{"task_kind": "daily_signin", "daily_checkin": {}}]}
+        });
+        assert!(!parse_checkin_detail(&pending).unwrap().checked_in_today);
+
+        let no_task = serde_json::json!({
+            "code": 0,
+            "data": {"tasks": [{"task_kind": "chat_activity"}]}
+        });
+        match parse_checkin_detail(&no_task) {
+            Err(CheckinError::NoTask(msg)) => assert!(msg.contains("chat_activity")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let login = serde_json::json!({
+            "code": 710012001,
+            "msg": "登录已过期，请重新登录"
+        });
+        assert!(matches!(
+            parse_checkin_detail(&login),
+            Err(CheckinError::LoginInvalid(_))
+        ));
+        let risk = serde_json::json!({"code": 710010702, "msg": "系统错误"});
+        assert!(matches!(
+            parse_checkin_detail(&risk),
+            Err(CheckinError::NoTask(_))
+        ));
+    }
+
+    #[test]
+    fn parses_checkin_claim_states() {
+        let ok = serde_json::json!({
+            "code": 0,
+            "data": {"reward_amount": 200, "continuous_days": 4, "checked_in": true}
+        });
+        assert_eq!(
+            parse_checkin_claim(&ok),
+            Ok(ClaimOutcome::Signed {
+                reward_amount: Some(200),
+                continuous_days: Some(4)
+            })
+        );
+        let idem = serde_json::json!({"code": 0, "data": {"idempotent": true}});
+        assert_eq!(parse_checkin_claim(&idem), Ok(ClaimOutcome::Already));
+        let biz_already = serde_json::json!({
+            "code": 0,
+            "data": {"biz_error": {"code": 4, "message": "已领取"}}
+        });
+        assert_eq!(parse_checkin_claim(&biz_already), Ok(ClaimOutcome::Already));
+        let biz_fail = serde_json::json!({
+            "code": 0,
+            "data": {"biz_error": {"code": 3, "message": "领取结果确认中"}}
+        });
+        match parse_checkin_claim(&biz_fail) {
+            Err(CheckinError::Failed(msg)) => assert!(msg.contains("领取结果确认中")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let unconfirmed = serde_json::json!({
+            "code": 0,
+            "data": {"checked_in": false}
+        });
+        assert!(matches!(
+            parse_checkin_claim(&unconfirmed),
+            Err(CheckinError::Failed(_))
+        ));
+        let login = serde_json::json!({"code": 710012001, "msg": "登录已过期"});
+        assert!(matches!(
+            parse_checkin_claim(&login),
+            Err(CheckinError::LoginInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn checkin_url_uses_desktop_fingerprint_when_available() {
+        let account = Account {
+            id: "1001".into(),
+            name: "甲".into(),
+            user_id: "1001".into(),
+            sec_id: String::new(),
+            avatar: String::new(),
+            profile: String::new(),
+            membership: String::new(),
+            session_id: "sid".into(),
+            credits: None,
+            credits_at: None,
+            credits_error: String::new(),
+            plan: String::new(),
+            plan_active: false,
+            quota: None,
+            checkin: None,
+            created_at: String::new(),
+            last_ok_at: None,
+            status: "ready".into(),
+            cooldown_until: 0,
+        };
+        let (web_a, tea_a) = device_ids_for("1001");
+        let (web_b, tea_b) = device_ids_for("1001");
+        assert_eq!((web_a.as_str(), tea_a.as_str()), (web_b.as_str(), tea_b.as_str()));
+        assert_eq!(web_a.len(), 10);
+        assert_eq!(tea_a.len(), 16);
+        assert!(web_a.chars().all(|c| c.is_ascii_digit()));
+        assert!(tea_a.chars().all(|c| c.is_ascii_digit()));
+        assert_ne!(web_a, device_ids_for("2002").0);
+
+        let desktop = DeviceInfo {
+            device_id: "did".into(),
+            install_id: "iid".into(),
+            pc_version: "2.40.1".into(),
+        };
+        let url = checkin_url("https://www.doubao.com/alice/ug/campaign/v3/detail/", &account, &desktop);
+        assert!(url.contains("aid=582478"));
+        assert!(url.contains("client_platform=pc_client"));
+        assert!(url.contains("device_id=did"));
+        assert!(url.contains("fp=verify_did"));
+        assert!(url.contains("pc_version=2.40.1"));
+        assert!(url.contains("iid=iid"));
+        assert!(url.contains(&format!("web_id={web_a}")));
+
+        let web = DeviceInfo::default();
+        let web_url = checkin_url("https://www.doubao.com/alice/ug/campaign/v3/detail/", &account, &web);
+        assert!(web_url.contains("aid=497858"));
+        assert!(!web_url.contains("client_platform="));
+    }
+
+    #[test]
+    #[ignore = "真实调用豆包上游（只读查询签到状态，不领取）"]
+    fn real_checkin_detail_roundtrip() {
+        let dir = local::user_data_dir().expect("豆包客户端目录");
+        let accs = local::scan_dir(&dir).expect("解析账号");
+        let device = local::device_info();
+        eprintln!(
+            "device_id={} install_id={} pc_version={}",
+            !device.device_id.is_empty(),
+            !device.install_id.is_empty(),
+            device.pc_version
+        );
+        let mut classified = 0;
+        for a in &accs {
+            let account = Account {
+                id: a.user_id.clone(),
+                name: a.nickname.clone(),
+                user_id: a.user_id.clone(),
+                sec_id: a.sec_id.clone(),
+                avatar: a.avatar.clone(),
+                profile: a.profile.clone(),
+                membership: a.membership.clone(),
+                session_id: a.session_id.clone(),
+                credits: None,
+                credits_at: None,
+                credits_error: String::new(),
+                plan: String::new(),
+                plan_active: false,
+                quota: None,
+                checkin: None,
+                created_at: String::new(),
+                last_ok_at: None,
+                status: "ready".into(),
+                cooldown_until: 0,
+            };
+            match fetch_checkin_status(&a.session_id, &account) {
+                Ok(st) => {
+                    classified += 1;
+                    eprintln!(
+                        "uid={} checked_in_today={} days={} reward={} total={}",
+                        a.user_id, st.checked_in_today, st.continuous_days, st.reward_amount, st.total_amount
+                    );
+                }
+                Err(CheckinError::LoginInvalid(e)) => {
+                    classified += 1;
+                    eprintln!("uid={} login_invalid={e}", a.user_id);
+                }
+                Err(CheckinError::NoTask(e)) => {
+                    classified += 1;
+                    eprintln!("uid={} no_task={e}", a.user_id);
+                }
+                Err(CheckinError::Failed(e)) => {
+                    eprintln!("uid={} failed={e}", a.user_id);
+                }
+            }
+        }
+        assert!(classified >= 1, "至少一个账号应能明确分类");
     }
 
     #[test]
