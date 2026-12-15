@@ -1341,6 +1341,67 @@ pub fn codex_restart() -> Result<crate::codex_restart::CodexRestartOutcome, Stri
     crate::codex_restart::restart()
 }
 
+// ── 一键接入 Qoder ─────────────────────────────────────────────
+//
+// 与 Codex 接入同构：改写用户机器上 Qoder 的 `settings.json`，所以同样有
+// status / connect / disconnect 三个口子；文件手术全在 `qoder` 模块里。
+
+/// Qoder 接入状态（只读，不碰任何文件）
+#[tauri::command]
+pub fn qoder_status(app: AppHandle) -> crate::qoder::QoderState {
+    let dir = data_dir(&app);
+    let settings = accounts::load_settings(&dir);
+    crate::qoder::state(settings.gateway_port, &settings.gateway_api_key, &dir)
+}
+
+/// 一键接入：把本网关写进 Qoder 的自定义 provider（openai-compatible）。
+///
+/// 前置条件与 Codex 接入相同：网关真的在监听、Key 非空，否则写进去的是一份连不上的配置。
+#[tauri::command]
+pub async fn qoder_connect(
+    app: AppHandle,
+    models: Vec<String>,
+    default_model: String,
+) -> Result<crate::qoder::QoderState, String> {
+    let dir = data_dir(&app);
+    let gw = crate::gateway::status();
+    if !gw.listening {
+        return Err("网关没有在监听 —— 先打开上面的「网关」开关，再接入 Qoder".into());
+    }
+    let settings = accounts::load_settings(&dir);
+    if settings.gateway_api_key.trim().is_empty() {
+        return Err("网关 API Key 还没生成 —— 先打开网关开关".into());
+    }
+    let body = match crate::gateway::models::cached() {
+        Some(b) => b,
+        None => crate::gateway::models::refresh(&dir, &settings.default_base_url)
+            .await
+            .ok_or("拉取模型清单失败（没有可用账号或上游不可达）")?,
+    };
+    let all = crate::catalog::chat_models(&body);
+    let picked = crate::codex::pick_models(&all, &models)?;
+    crate::qoder::connect(
+        gw.port,
+        &settings.gateway_api_key,
+        &default_model,
+        &picked,
+        &dir,
+    )
+}
+
+/// 断开：只删本网关写进 Qoder 的 provider 条目，其他配置原样保留
+#[tauri::command]
+pub fn qoder_disconnect(app: AppHandle) -> Result<crate::qoder::QoderState, String> {
+    let dir = data_dir(&app);
+    crate::qoder::disconnect(&dir)?;
+    let settings = accounts::load_settings(&dir);
+    Ok(crate::qoder::state(
+        settings.gateway_port,
+        &settings.gateway_api_key,
+        &dir,
+    ))
+}
+
 /// 重新签发网关 API Key，返回新值。
 ///
 /// 只影响客户端配置，不碰账号凭证：泄露了随时换一枚即可，不用重新登录任何账号。

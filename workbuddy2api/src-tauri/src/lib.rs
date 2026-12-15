@@ -17,6 +17,8 @@ mod codex_restart;
 mod commands;
 // 对外 API 网关：独立端口 + Key + OpenAI 兼容（见 gateway/mod.rs）
 mod gateway;
+// 一键接入 Qoder：写它的 settings.json 自定义 provider（见 qoder.rs）
+mod qoder;
 // HTTP/1.1 服务器原语（网关用；手写是因为 offline 装不了新依赖）
 mod http;
 mod httpsrv;
@@ -147,6 +149,10 @@ pub fn run() {
             commands::codex_disconnect,
             commands::codex_app_running,
             commands::codex_restart,
+            // 一键接入 Qoder：改它的 settings.json，同样有 status/connect/disconnect
+            commands::qoder_status,
+            commands::qoder_connect,
+            commands::qoder_disconnect,
             // 加速更新下载（多镜像源 + 签名自验，见 accel.rs）
             accel::update_accelerated,
         ])

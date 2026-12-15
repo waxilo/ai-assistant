@@ -782,6 +782,9 @@ body.modal-open .content {
   border-radius: 13px;
 }
 .seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -807,6 +810,13 @@ body.modal-open .content {
 .seg button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+.card-head .seg {
+  margin: 0 0 0 auto;
+  padding: 3px;
+}
+.card-head .seg button {
+  padding: 5px 12px;
 }
 
 /* ── 添加账号：自动扫描出的本机账号列表 ───────────────────── */

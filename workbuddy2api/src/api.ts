@@ -17,6 +17,7 @@ import type {
   ChatModel,
   CodexState,
   CodexRestartOutcome,
+  QoderState,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -186,6 +187,26 @@ export const codexDisconnect = () => invoke<CodexState>("codex_disconnect");
 /** 重启 Codex 桌面应用（它只在启动时读一次配置，接入/断开后不重启不生效） */
 export const codexRestart = () =>
   invoke<CodexRestartOutcome>("codex_restart");
+
+/**
+ * Qoder 接入状态 —— **只读**，不碰任何文件。
+ *
+ * 与 Codex 接入同构：会改写 `~/.qoder-cn/settings.json` / `~/.qoder/settings.json`
+ * 的自定义 provider，所以必须能看见状态、也能原样撤回。
+ */
+export const qoderStatus = () => invoke<QoderState>("qoder_status");
+
+/**
+ * 一键接入 Qoder：把本网关写进 Qoder 的自定义 provider（openai-compatible）。
+ *
+ * `models` 是勾选的 slug 列表，`defaultModel` 必须在里面。后端会先查
+ * 「网关在监听」与「Key 非空」。
+ */
+export const qoderConnect = (models: string[], defaultModel: string) =>
+  invoke<QoderState>("qoder_connect", { models, defaultModel });
+
+/** 断开：只删本网关写进 Qoder 的 provider 条目，其他配置原样保留 */
+export const qoderDisconnect = () => invoke<QoderState>("qoder_disconnect");
 
 /**
  * 积分简报的**日条目**（新的在前）。

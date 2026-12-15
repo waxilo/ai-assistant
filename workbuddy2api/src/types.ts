@@ -358,6 +358,30 @@ export interface CodexRestartOutcome {
   app: string | null;
 }
 
+/**
+ * Qoder 接入状态（后端 `qoder::state`，**只读**）。
+ *
+ * `models` 是回读 Qoder 设置文件里本应用那条 provider 得到的 slug 列表，
+ * 页面按它回填勾选。
+ */
+export interface QoderState {
+  /** `~/.qoder-cn` 或 `~/.qoder` 目录是否存在（没装 Qoder 就没得接） */
+  detected: boolean;
+  /** provider 条目存在，且地址 / Key / 模型清单都对得上 */
+  connected: boolean;
+  /** 已接入但网关地址或 Key 变了，需要重新接一次 */
+  stale: boolean;
+  /** 实际读写的设置文件路径 */
+  paths: string[];
+  providerId: string;
+  /** 期望的网关地址（按当前端口算） */
+  baseUrl: string;
+  /** provider 里当前声明的默认模型 */
+  model: string;
+  /** 已写进 provider 的模型 slug */
+  models: string[];
+}
+
 export type LogCategory = "checkin" | "renew" | "notify" | "api" | "system";
 
 /**

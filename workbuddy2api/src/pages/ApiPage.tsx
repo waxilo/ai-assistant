@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { Account, ChatModel, CodexState, GatewayState, Settings } from "../types";
+import type {
+  Account,
+  ChatModel,
+  CodexState,
+  GatewayState,
+  QoderState,
+  Settings,
+} from "../types";
 import {
   applySettings,
   chatModels,
@@ -10,6 +17,9 @@ import {
   codexStatus,
   gatewayKeyRotate,
   gatewayStatus,
+  qoderConnect,
+  qoderDisconnect,
+  qoderStatus,
 } from "../api";
 import { accountLabel, copyText } from "../common";
 import type { ConfirmReq, Toast } from "../common";
@@ -35,6 +45,8 @@ interface Props {
   onToast: (t: Toast) => void;
 }
 
+type QuickTab = "codex" | "qoder";
+
 /** Key 打码：只露前 8 后 4，足够辨认是哪一枚，又不足以被截屏带走 */
 function maskKey(k: string): string {
   if (!k) return "（尚未生成）";
@@ -55,6 +67,141 @@ function expiryDay(ms: number | null): string {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   return `${mm}-${dd}`;
+}
+
+/** Codex / Qoder 共用的模型勾选弹窗（草稿制：点「接入」才写文件） */
+function ModelPickDialog({
+  title,
+  subtitle,
+  label,
+  models,
+  draft,
+  onDraft,
+  defaultModel,
+  onDefault,
+  query,
+  onQuery,
+  filtered,
+  busy,
+  connected,
+  onClose,
+  onSubmit,
+}: {
+  title: string;
+  subtitle: string;
+  label: string;
+  models: ChatModel[];
+  draft: string[];
+  onDraft: (v: string[]) => void;
+  defaultModel: string;
+  onDefault: (v: string) => void;
+  query: string;
+  onQuery: (v: string) => void;
+  filtered: ChatModel[];
+  busy: boolean;
+  connected: boolean;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  const picked = models.filter((m) => draft.includes(m.slug));
+  return (
+    <Dialog
+      size="md"
+      icon={<IconPlug size={16} />}
+      title={title}
+      subtitle={subtitle}
+      label={label}
+      fixedBodyHeight={390}
+      onClose={onClose}
+      tools={
+        <div className="billing-tools">
+          <label className="billing-all">
+            <input
+              type="checkbox"
+              checked={models.length > 0 && draft.length === models.length}
+              ref={(el) => {
+                if (el) el.indeterminate = draft.length > 0 && draft.length < models.length;
+              }}
+              onChange={() => onDraft(draft.length === models.length ? [] : models.map((m) => m.slug))}
+            />
+            全选
+          </label>
+          <span className="billing-count">
+            已选 {draft.length} / {models.length}
+          </span>
+          <label className="billing-all">
+            默认
+            <select
+              className="codex-default"
+              value={picked.some((m) => m.slug === defaultModel) ? defaultModel : ""}
+              onChange={(e) => onDefault(e.target.value)}
+            >
+              {picked.length === 0 && <option value="">（先勾模型）</option>}
+              {picked.map((m) => (
+                <option key={m.slug} value={m.slug}>
+                  {m.name || m.slug}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      }
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>
+            取消
+          </button>
+          <button
+            className="btn primary"
+            disabled={busy || draft.length === 0}
+            onClick={onSubmit}
+          >
+            {busy ? "写入中…" : connected ? "保存" : "接入"}
+          </button>
+        </>
+      }
+    >
+      <div className="modal-fill">
+        <input
+          type="text"
+          placeholder="按模型名或 slug 过滤…"
+          value={query}
+          onChange={(e) => onQuery(e.target.value)}
+        />
+        {filtered.length === 0 ? (
+          <p className="empty">没有匹配「{query}」的模型。</p>
+        ) : (
+          <div className="billing-list">
+            {filtered.map((m) => {
+              const on = draft.includes(m.slug);
+              return (
+                <label key={m.slug} className={"billing-row" + (on ? " picked" : "")}>
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    onChange={() =>
+                      onDraft(
+                        on ? draft.filter((s) => s !== m.slug) : [...draft, m.slug],
+                      )
+                    }
+                  />
+                  <span className="pick-main">
+                    <span className="pick-name">
+                      {m.name}
+                      <span className="mono pick-slug">{m.slug}</span>
+                    </span>
+                  </span>
+                  <span className="billing-meta">
+                    {m.free ? "免费" : m.credits.trim() || "倍率未知"}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
 }
 
 export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }: Props) {
@@ -82,6 +229,20 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
   const [codexBusy, setCodexBusy] = useState(false);
   /** Codex 应用此刻在不在跑：在跑才谈得上「要重启才生效」 */
   const [codexRunning, setCodexRunning] = useState(false);
+
+  // Qoder 接入：与 Codex 同构，状态同样以后端回读设置文件为准
+  const [qoder, setQoder] = useState<QoderState | null>(null);
+  const [qoderOpen, setQoderOpen] = useState(false);
+  const [qoderDraft, setQoderDraft] = useState<string[]>([]);
+  const [qoderDefault, setQoderDefault] = useState("");
+  const [qoderQuery, setQoderQuery] = useState("");
+  const [qoderBusy, setQoderBusy] = useState(false);
+
+  // 快捷接入 tab：两个都接入了就默认停在已接的那个，用户手动切过就不再被状态更新拽走
+  const [qcTab, setQcTab] = useState<QuickTab>("codex");
+  const [qcTouched, setQcTouched] = useState(false);
+  const qoderTab: QuickTab =
+    qcTouched ? qcTab : codex?.connected ? "codex" : qoder?.connected ? "qoder" : qcTab;
 
   const [showKey, setShowKey] = useState(false);
   const [portDraft, setPortDraft] = useState(String(settings.gateway_port));
@@ -196,6 +357,20 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
           onToast({ kind: "err", text: `网关已关闭，但 Codex 配置还原失败：${e}` });
         } finally {
           setCodexBusy(false);
+        }
+      }
+      // Qoder 还指着本网关的话同样摘掉条目，避免它继续打一个关掉的端口
+      if (!on && qoder && (qoder.connected || qoder.stale)) {
+        setQoderBusy(true);
+        try {
+          setQoder(await qoderDisconnect());
+          if (!codex?.connected) {
+            onToast({ kind: "ok", text: "网关已关闭，Qoder 配置已还原" });
+          }
+        } catch (e) {
+          onToast({ kind: "err", text: `网关已关闭，但 Qoder 配置还原失败：${e}` });
+        } finally {
+          setQoderBusy(false);
         }
       }
     } finally {
@@ -361,6 +536,70 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
     }
   };
 
+  // ── Qoder 接入 ────────────────────────────────────────────────
+
+  const refreshQoder = useCallback(async () => {
+    try {
+      setQoder(await qoderStatus());
+    } catch {
+      setQoder(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshQoder();
+  }, [refreshQoder]);
+
+  const openQoderPick = () => {
+    const known = new Set(models.map((m) => m.slug));
+    const seed = (qoder?.models ?? []).filter((s) => known.has(s));
+    const initial = seed.length > 0 ? seed : models.slice(0, 1).map((m) => m.slug);
+    setQoderDraft(initial);
+    setQoderDefault(
+      qoder?.model && initial.includes(qoder.model) ? qoder.model : (initial[0] ?? ""),
+    );
+    setQoderQuery("");
+    setQoderOpen(true);
+  };
+
+  const doQoderConnect = async () => {
+    if (qoderDraft.length === 0) {
+      onToast({ kind: "err", text: "至少要勾选一个模型" });
+      return;
+    }
+    setQoderBusy(true);
+    try {
+      const st = await qoderConnect(qoderDraft, qoderDefault || qoderDraft[0]);
+      setQoder(st);
+      setQoderOpen(false);
+      onToast({ kind: "ok", text: "已接入 Qoder：模型选择器约 1 分钟内自动刷新，无需重启" });
+    } catch (e) {
+      onToast({ kind: "err", text: String(e) });
+    } finally {
+      setQoderBusy(false);
+    }
+  };
+
+  const doQoderDisconnect = async () => {
+    const ok = await askConfirm({
+      title: "断开 Qoder 接入",
+      body:
+        "会从 Qoder 的 settings.json 里删掉本网关写入的 provider 条目，其它自定义模型与设置原样保留。",
+      okText: "断开",
+      danger: true,
+    });
+    if (!ok) return;
+    setQoderBusy(true);
+    try {
+      setQoder(await qoderDisconnect());
+      onToast({ kind: "ok", text: "已断开：Qoder 配置已还原" });
+    } catch (e) {
+      onToast({ kind: "err", text: String(e) });
+    } finally {
+      setQoderBusy(false);
+    }
+  };
+
   // 只绑回环，所以这里不需要再"按配置拼 host"——写死 127.0.0.1 与网关一致
   const baseUrl = `http://127.0.0.1:${settings.gateway_port}/v1`;
   const listening = state?.listening ?? false;
@@ -381,8 +620,10 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
     const q = codexQuery.trim().toLowerCase();
     return !q || m.slug.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
   });
-  /** 弹窗里「默认模型」下拉的候选：只列已勾上的（默认模型必须写进同一份目录） */
-  const codexPicked = models.filter((m) => codexDraft.includes(m.slug));
+  const qoderFiltered = models.filter((m) => {
+    const q = qoderQuery.trim().toLowerCase();
+    return !q || m.slug.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+  });
 
   return (
     <div className="panel-page">
@@ -446,8 +687,8 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
             <p className="gateway-head-desc">
               把账号池的积分变成一个 OpenAI 兼容接口：只在本机起端口、每个请求都要带
               Key、按积分到期时间自动选号。这条通道<b>不碰官方客户端</b>的任何配置，
-              客户端该登录还登录、该用还照用。关掉网关时会自动断开 Codex
-              接入、还原它的配置并重启。
+              客户端该登录还登录、该用还照用。关掉网关时会自动断开 Codex 与 Qoder
+              接入、还原它们的配置（Codex 还会顺手重启）。
             </p>
           </div>
           <Switch
@@ -518,130 +759,261 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
         </div>
       </div>
 
-      <div className="card">
+      <div className="card" role="region" aria-label="快捷接入">
         <div className="card-head">
-          <span>接入 Codex</span>
-          <span
-            className={`badge ${
-              codex?.connected ? "badge-ok" : "badge-idle"
-            }`}
-          >
-            {!codex
-              ? "未知"
-              : !codex.found
-                ? "未装 Codex"
-                : codex.connected
-                  ? "已接入"
-                  : "未接入"}
-          </span>
+          <span>快捷接入</span>
+          <div className="seg" role="tablist" aria-label="快捷接入目标">
+            <button
+              role="tab"
+              aria-selected={qoderTab === "codex"}
+              className={qoderTab === "codex" ? "active" : ""}
+              onClick={() => {
+                setQcTouched(true);
+                setQcTab("codex");
+              }}
+            >
+              Codex 接入
+              <span
+                className={`badge ${codex?.connected ? "badge-ok" : "badge-idle"}`}
+              >
+                {!codex
+                  ? "未知"
+                  : !codex.found
+                    ? "未装 Codex"
+                    : codex.connected
+                      ? "已接入"
+                      : "未接入"}
+              </span>
+            </button>
+            <button
+              role="tab"
+              aria-selected={qoderTab === "qoder"}
+              className={qoderTab === "qoder" ? "active" : ""}
+              onClick={() => {
+                setQcTouched(true);
+                setQcTab("qoder");
+              }}
+            >
+              Qoder 接入
+              <span className={`badge ${qoder?.connected ? "badge-ok" : "badge-idle"}`}>
+                {!qoder
+                  ? "未知"
+                  : !qoder.detected
+                    ? "未检测到 Qoder"
+                    : qoder.connected
+                      ? "已接入"
+                      : qoder.stale
+                        ? "需重新接入"
+                        : "未接入"}
+              </span>
+            </button>
+          </div>
         </div>
 
-        {codex?.connected ? (
-          <div className="set-group">
-            <Row
-              title="默认模型"
-              desc="Codex 启动时默认选中的那个，进去之后也能换。"
-              ctrl={<code className="mono">{codex.model || "—"}</code>}
-            />
-            <Row
-              title="已接入的模型"
-              // 后端旧版本这一栏可能没字段（见 codex.rs 的 camelCase 契约）：
-              // 兜底成空表，宁可不显示也不能在渲染里抛错把整棵树带走
-              desc={(codex.catalogModels ?? []).join("、") || "（模型目录是空的）"}
-              ctrl={
-                <span className="badge badge-ok">{(codex.catalogModels ?? []).length} 个</span>
-              }
-            />
-          </div>
-        ) : (
+        {qoderTab === "codex" ? (
           <>
-            <div className="note info">
-              <IconPlug />
-              <span>
-                输入框里那个地址和 Key 是给任意 OpenAI 兼容客户端的（Cursor、Cline、自己的脚本）；
-                Codex 点下面的按钮自动写。若 Codex <b>卡在启动</b>、转圈不动，先确认这台机器能访问{" "}
-                <code className="mono">chatgpt.com</code> —— 它启动时要向那里取账号设置，
-                取不到就会一直等（与本网关无关）。
-              </span>
-            </div>
-            {modelErr ? (
-              <div className="note danger">
-                <IconAlertTriangle />
-                <span>{modelErr}</span>
+            {codex?.connected ? (
+              <div className="set-group">
+                <Row
+                  title="默认模型"
+                  desc="Codex 启动时默认选中的那个，进去之后也能换。"
+                  ctrl={<code className="mono">{codex.model || "—"}</code>}
+                />
+                <Row
+                  title="已接入的模型"
+                  // 后端旧版本这一栏可能没字段（见 codex.rs 的 camelCase 契约）：
+                  // 兜底成空表，宁可不显示也不能在渲染里抛错把整棵树带走
+                  desc={(codex.catalogModels ?? []).join("、") || "（模型目录是空的）"}
+                  ctrl={
+                    <span className="badge badge-ok">{(codex.catalogModels ?? []).length} 个</span>
+                  }
+                />
               </div>
-            ) : models.length === 0 ? (
+            ) : (
+              <>
+                <div className="note info">
+                  <IconPlug />
+                  <span>
+                    输入框里那个地址和 Key 是给任意 OpenAI 兼容客户端的（Cursor、Cline、自己的脚本）；
+                    Codex 点下面的按钮自动写。若 Codex <b>卡在启动</b>、转圈不动，先确认这台机器能访问{" "}
+                    <code className="mono">chatgpt.com</code> —— 它启动时要向那里取账号设置，
+                    取不到就会一直等（与本网关无关）。
+                  </span>
+                </div>
+                {modelErr ? (
+                  <div className="note danger">
+                    <IconAlertTriangle />
+                    <span>{modelErr}</span>
+                  </div>
+                ) : models.length === 0 ? (
+                  <div className="note warn">
+                    <IconAlertTriangle />
+                    <span>
+                      {modelBusy
+                        ? "正在拉取上游模型清单…"
+                        : "还没拉到模型清单：先打开网关开关，并确保至少有一个可用账号。"}
+                    </span>
+                  </div>
+                ) : null}
+              </>
+            )}
+
+            {codex && !codex.found && (
               <div className="note warn">
                 <IconAlertTriangle />
                 <span>
-                  {modelBusy
-                    ? "正在拉取上游模型清单…"
-                    : "还没拉到模型清单：先打开网关开关，并确保至少有一个可用账号。"}
+                  没有找到 Codex 的配置目录（
+                  <code className="mono">{codex.configPath || "~/.codex"}</code>
+                  ）。先安装并运行一次 Codex，再回来接入。
                 </span>
               </div>
-            ) : null}
+            )}
+
+            <div className="card-actions">
+              {codex?.connected ? (
+                <>
+                  <button
+                    className="btn small primary"
+                    disabled={codexBusy}
+                    onClick={() => void doCodexRestart()}
+                  >
+                    <IconPower size={14} />
+                    重启 Codex
+                  </button>
+                  <button className="btn small" disabled={codexBusy} onClick={openCodexPick}>
+                    换模型
+                  </button>
+                  <button
+                    className="btn small danger"
+                    disabled={codexBusy}
+                    onClick={() => void doCodexDisconnect()}
+                  >
+                    断开
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className="btn small primary"
+                    disabled={codexBusy || models.length === 0 || !codex?.found || !listening}
+                    title={
+                      !codex?.found
+                        ? "先安装并运行一次 Codex"
+                        : !listening
+                          ? "先打开上面的网关开关"
+                          : "选择要写进 Codex 的模型"
+                    }
+                    onClick={openCodexPick}
+                  >
+                    <IconPlug size={14} />
+                    选择模型并接入
+                  </button>
+                  <button
+                    className="btn small"
+                    disabled={modelBusy}
+                    onClick={() => void refreshModels()}
+                  >
+                    {modelBusy ? "拉取中…" : "刷新清单"}
+                  </button>
+                </>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            {qoder?.connected ? (
+              <div className="set-group">
+                <Row
+                  title="默认模型"
+                  desc="在 Qoder 的模型选择里选「WorkBuddy2API」时默认用的模型，进去之后也能换。"
+                  ctrl={<code className="mono">{qoder.model || "—"}</code>}
+                />
+                <Row
+                  title="已接入的模型"
+                  desc={(qoder.models ?? []).join("、") || "（模型列表是空的）"}
+                  ctrl={<span className="badge badge-ok">{(qoder.models ?? []).length} 个</span>}
+                />
+              </div>
+            ) : (
+              <div className="note info">
+                <IconPlug />
+                <span>
+                  写入 Qoder 的自定义 provider（openai-compatible）。接入后在 Qoder 的模型选择里选
+                  「WorkBuddy2API」；接入后无需重启，模型选择器会自动刷新。Qoder 的「设置 → 模型」页有启动缓存，不会即时刷新。
+                </span>
+              </div>
+            )}
+
+            {qoder && !qoder.detected && (
+              <div className="note warn">
+                <IconAlertTriangle />
+                <span>
+                  没有找到 Qoder 的配置目录（<code className="mono">~/.qoder-cn</code> 或{" "}
+                  <code className="mono">~/.qoder</code>）。先安装并运行一次 Qoder，再回来接入。
+                </span>
+              </div>
+            )}
+
+            {qoder?.detected && (qoder.paths ?? []).length > 0 && (
+              <div className="note info">
+                <span>
+                  配置文件：<code className="mono">{qoder.paths.join("、")}</code>
+                </span>
+              </div>
+            )}
+
+            <div className="card-actions">
+              {qoder?.connected ? (
+                <>
+                  <button className="btn small" disabled={qoderBusy} onClick={openQoderPick}>
+                    换模型
+                  </button>
+                  <button
+                    className="btn small danger"
+                    disabled={qoderBusy}
+                    onClick={() => void doQoderDisconnect()}
+                  >
+                    断开
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className="btn small primary"
+                    disabled={qoderBusy || models.length === 0 || !qoder?.detected || !listening}
+                    title={
+                      !qoder?.detected
+                        ? "先安装并运行一次 Qoder"
+                        : !listening
+                          ? "先打开上面的网关开关"
+                          : "选择要写进 Qoder 的模型"
+                    }
+                    onClick={openQoderPick}
+                  >
+                    <IconPlug size={14} />
+                    选择模型并接入
+                  </button>
+                  {qoder?.stale && (
+                    <button
+                      className="btn small danger"
+                      disabled={qoderBusy}
+                      onClick={() => void doQoderDisconnect()}
+                    >
+                      断开
+                    </button>
+                  )}
+                  <button
+                    className="btn small"
+                    disabled={modelBusy}
+                    onClick={() => void refreshModels()}
+                  >
+                    {modelBusy ? "拉取中…" : "刷新清单"}
+                  </button>
+                </>
+              )}
+            </div>
           </>
         )}
-
-        {codex && !codex.found && (
-          <div className="note warn">
-            <IconAlertTriangle />
-            <span>
-              没有找到 Codex 的配置目录（
-              <code className="mono">{codex.configPath || "~/.codex"}</code>
-              ）。先安装并运行一次 Codex，再回来接入。
-            </span>
-          </div>
-        )}
-
-        <div className="card-actions">
-          {codex?.connected ? (
-            <>
-              <button
-                className="btn small primary"
-                disabled={codexBusy}
-                onClick={() => void doCodexRestart()}
-              >
-                <IconPower size={14} />
-                重启 Codex
-              </button>
-              <button className="btn small" disabled={codexBusy} onClick={openCodexPick}>
-                换模型
-              </button>
-              <button
-                className="btn small danger"
-                disabled={codexBusy}
-                onClick={() => void doCodexDisconnect()}
-              >
-                断开
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                className="btn small primary"
-                disabled={codexBusy || models.length === 0 || !codex?.found || !listening}
-                title={
-                  !codex?.found
-                    ? "先安装并运行一次 Codex"
-                    : !listening
-                      ? "先打开上面的网关开关"
-                      : "选择要写进 Codex 的模型"
-                }
-                onClick={openCodexPick}
-              >
-                <IconPlug size={14} />
-                选择模型并接入
-              </button>
-              <button
-                className="btn small"
-                disabled={modelBusy}
-                onClick={() => void refreshModels()}
-              >
-                {modelBusy ? "拉取中…" : "刷新清单"}
-              </button>
-            </>
-          )}
-        </div>
       </div>
 
       {/* ── 可用模型弹窗（只读清单：查倍率、复制模型名） ── */}
@@ -726,110 +1098,44 @@ export function ApiPage({ settings, accounts, askConfirm, onSettings, onToast }:
 
       {/* ── 接入 Codex 弹窗（草稿制：点「接入」才写文件） ── */}
       {codexOpen && (
-        <Dialog
-          size="md"
-          icon={<IconPlug size={16} />}
+        <ModelPickDialog
           title={codex?.connected ? "更换 Codex 模型" : "接入 Codex"}
           subtitle="勾选的模型会写进 Codex 的模型目录，并出现在它的 /model 选择器里；没勾的不会出现。"
           label="选择要接入 Codex 的模型"
-          fixedBodyHeight={390}
+          models={models}
+          draft={codexDraft}
+          onDraft={setCodexDraft}
+          defaultModel={codexDefault}
+          onDefault={setCodexDefault}
+          query={codexQuery}
+          onQuery={setCodexQuery}
+          filtered={codexFiltered}
+          busy={codexBusy}
+          connected={!!codex?.connected}
           onClose={() => setCodexOpen(false)}
-          tools={
-            <div className="billing-tools">
-              <label className="billing-all">
-                <input
-                  type="checkbox"
-                  checked={models.length > 0 && codexDraft.length === models.length}
-                  ref={(el) => {
-                    if (el)
-                      el.indeterminate =
-                        codexDraft.length > 0 && codexDraft.length < models.length;
-                  }}
-                  onChange={() =>
-                    setCodexDraft(
-                      codexDraft.length === models.length ? [] : models.map((m) => m.slug),
-                    )
-                  }
-                />
-                全选
-              </label>
-              <span className="billing-count">
-                已选 {codexDraft.length} / {models.length}
-              </span>
-              <label className="billing-all">
-                默认
-                <select
-                  className="codex-default"
-                  value={codexPicked.some((m) => m.slug === codexDefault) ? codexDefault : ""}
-                  onChange={(e) => setCodexDefault(e.target.value)}
-                >
-                  {codexPicked.length === 0 && <option value="">（先勾模型）</option>}
-                  {codexPicked.map((m) => (
-                    <option key={m.slug} value={m.slug}>
-                      {m.name || m.slug}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          }
-          footer={
-            <>
-              <button className="btn" onClick={() => setCodexOpen(false)}>
-                取消
-              </button>
-              <button
-                className="btn primary"
-                disabled={codexBusy || codexDraft.length === 0}
-                onClick={() => void doCodexConnect()}
-              >
-                {codexBusy ? "写入中…" : codex?.connected ? "保存" : "接入"}
-              </button>
-            </>
-          }
-        >
-          <div className="modal-fill">
-            <input
-              type="text"
-              placeholder="按模型名或 slug 过滤…"
-              value={codexQuery}
-              onChange={(e) => setCodexQuery(e.target.value)}
-            />
-            {codexFiltered.length === 0 ? (
-              <p className="empty">没有匹配「{codexQuery}」的模型。</p>
-            ) : (
-              <div className="billing-list">
-                {codexFiltered.map((m) => {
-                  const on = codexDraft.includes(m.slug);
-                  return (
-                    <label key={m.slug} className={"billing-row" + (on ? " picked" : "")}>
-                      <input
-                        type="checkbox"
-                        checked={on}
-                        onChange={() =>
-                          setCodexDraft(
-                            on
-                              ? codexDraft.filter((s) => s !== m.slug)
-                              : [...codexDraft, m.slug],
-                          )
-                        }
-                      />
-                      <span className="pick-main">
-                        <span className="pick-name">
-                          {m.name}
-                          <span className="mono pick-slug">{m.slug}</span>
-                        </span>
-                      </span>
-                      <span className="billing-meta">
-                        {m.free ? "免费" : m.credits.trim() || "倍率未知"}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </Dialog>
+          onSubmit={() => void doCodexConnect()}
+        />
+      )}
+
+      {/* ── 接入 Qoder 弹窗（草稿制：点「接入」才写文件） ── */}
+      {qoderOpen && (
+        <ModelPickDialog
+          title={qoder?.connected ? "更换 Qoder 模型" : "接入 Qoder"}
+          subtitle="勾选的模型会写进 Qoder 的自定义 provider，并出现在它的模型选择里；没勾的不会出现。"
+          label="选择要接入 Qoder 的模型"
+          models={models}
+          draft={qoderDraft}
+          onDraft={setQoderDraft}
+          defaultModel={qoderDefault}
+          onDefault={setQoderDefault}
+          query={qoderQuery}
+          onQuery={setQoderQuery}
+          filtered={qoderFiltered}
+          busy={qoderBusy}
+          connected={!!qoder?.connected}
+          onClose={() => setQoderOpen(false)}
+          onSubmit={() => void doQoderConnect()}
+        />
       )}
 
       {/* ── 扣费账号弹窗（草稿制：点「保存」才生效） ── */}

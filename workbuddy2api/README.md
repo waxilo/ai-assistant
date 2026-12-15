@@ -62,8 +62,8 @@ npm run tauri build
 macOS universal + Windows NSIS 并更新 `workbuddy2api-latest` 通道。
 
 ```bash
-git tag workbuddy2api-v0.2.12
-git push origin workbuddy2api-v0.2.12
+git tag workbuddy2api-v0.2.16
+git push origin workbuddy2api-v0.2.16
 ```
 
 ---
@@ -74,9 +74,9 @@ git push origin workbuddy2api-v0.2.12
 - [x] 网关：`/v1/chat/completions`、`/v1/models`、Key 鉴权、非流式聚合
 - [x] 上游加固：错误分级（12 类）、两档冷却、熔断、`developer` 角色归一
 - [x] 网关：`/v1/responses` 转换层（[说明](docs/responses-wire.md)）
-- [x] API 接入页：开关、Key、监听设置、扣费备选账号、接入 Codex（一键写入 config.toml + 模型目录）
+- [x] API 接入页：开关、Key、监听设置、扣费备选账号、接入 Codex（一键写入 config.toml + 模型目录）、一键接入 Qoder
 - [x] 端口只在网关关闭时可改：开着网关时输入框锁定，先关网关再改端口
-- [x] 关网关自动收尾：断开 Codex 接入、按备份还原 `config.toml`，并重启正在运行的 Codex
+- [x] 关网关自动收尾：断开 Codex / Qoder 接入、还原各自配置，并重启正在运行的 Codex
 - [x] 紫色应用图标：与同门的 WorkBuddy Assistant（深绿底）在 Dock / 任务栏里一眼分开
 - [x] 添加账号支持 JSON 导入导出：导出的 JSON 只含 access token；导入的账号标记为**公用 token**——照常签到、走网关，但不自动续签、不上传凭证池（替共享票续签会把真正持链的一方踢下线）；重新从本机登录文件 / 浏览器登录导入同一账号即可恢复续签
 - [x] 同账号合并优先级：本地登录 > 云端同步 > 手动导入。低优先级的副本不覆盖可用的高优先级账号（只补空字段）；账号不可用（判死 / 续签链过期 / 无链且过期）时任何来源直接覆盖。导入账号被云端副本接管后转回正常续签规则，公用 token 本身永不回写池
@@ -103,6 +103,21 @@ git push origin workbuddy2api-v0.2.12
 本机曾累积 **392 条完全相同的 UserPromptSubmit hook**，每个 turn 都要跑完它们才发请求
 （实测 118~153 秒），而这一层是用户配置改不掉的。排查与去重步骤见
 [`docs/responses-wire.md`](docs/responses-wire.md) 的「思考很久」一节。
+
+**Qoder 也可以在页面上「一键接入」**：开启网关后勾选要暴露的模型、选默认模型，点「接入」，
+即可在 Qoder 的模型选择里看到「WorkBuddy2API」。
+
+写入的是 Qoder 的 BYOK 自定义 provider（`type: openai-compatible`、`protocol: openai`、
+`authType: bearer`，请求路径为 `<baseUrl>/chat/completions`，所以 `baseUrl` 用
+`http://127.0.0.1:<port>/v1`）：
+
+- 目标文件：`~/.qoder-cn/settings.json` 与 `~/.qoder/settings.json`（目录存在才写）。
+- 键名：`qoder-custom-<uuid>`，uuid 落在应用数据目录的 `qoder.json`，重启后不变。
+- 只增删自己那一条 provider，其余 provider / 顶层键原样保留（保留原键序）；首次写入前把原文件备份为
+  `<app-data>/qoder-cn-settings.bak.json` / `qoder-settings.bak.json`。
+- 网关端口或 Key 变了，页面会提示「需重新接入」，再点一次即可；关闭网关会自动把条目摘掉。
+- 无需重启：Qoder 的模型选择器从 settings.json 热读取 provider（最长约 1 分钟自动刷新）；
+  但 Qoder 0.6.2 的「设置 → 模型」页会把 profile 清单缓存在主进程内存里，外部改写该文件不会即时刷新这个页面。
 
 其它客户端（Cursor、Cline、Cherry Studio、Continue、自己的脚本）**由你自己填**：
 把上面的 Base URL 与 API Key 填进「自定义供应商 / 覆盖 OpenAI Base URL」，模型名照清单挑一个。
