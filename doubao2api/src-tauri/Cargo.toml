@@ -1,6 +1,6 @@
 [package]
 name = "doubao2api"
-version = "0.1.0"
+version = "0.1.1"
 description = "Doubao2API：把豆包账号池转成 OpenAI 兼容 API"
 authors = ["waxilo"]
 edition = "2021"
