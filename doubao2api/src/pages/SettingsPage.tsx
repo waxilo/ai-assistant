@@ -210,7 +210,7 @@ export function SettingsPage({
           </label>
         </div>
         <p className="muted small">
-          仅个人豆包账号有每日签到；工作/企业账号会记为「无签到活动」。
+          任务面板里没有「每日签到」任务的账号记为「无签到活动」；上游拒绝（如 `710010702 系统错误`）记为失败。
         </p>
       </div>
 

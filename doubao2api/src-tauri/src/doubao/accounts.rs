@@ -17,7 +17,7 @@ pub struct CheckinRecord {
     pub success: bool,
     #[serde(default)]
     pub already: bool,
-    /// 工作/企业账号没有签到活动（不是失败，也不冷却账号）
+    /// 任务面板里没有「每日签到」任务（不是失败，也不冷却账号）
     #[serde(default)]
     pub no_task: bool,
     #[serde(default)]

@@ -23,7 +23,9 @@ const CHECKIN_DETAIL_URL: &str = "https://www.doubao.com/alice/ug/campaign/v3/de
 const CHECKIN_CLAIM_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin";
 const CHECKIN_CAMPAIGN_GROUP: &str = "pc_incentive_task_mvp_v3";
 const LOGIN_INVALID_CODE: i64 = 710012001;
-const NO_ACTIVITY_OR_RISK_CODE: i64 = 710010702;
+/// 豆包通用「系统错误」，积分/套餐/活动接口都会用它表示被拒（如缺签名、触发风控），
+/// 不代表账号没有签到活动。
+const GENERIC_SYSTEM_ERROR_CODE: i64 = 710010702;
 const CHECKIN_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DoubaoDesktop/2.32.6 Chrome/147.0.7727.149 Safari/537.36";
 const CHECKIN_DESKTOP_UA_PREFIX: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/";
 
@@ -568,9 +570,10 @@ fn parse_checkin_detail(v: &Value) -> Result<CheckinStatus, CheckinError> {
     if code == LOGIN_INVALID_CODE {
         return Err(CheckinError::LoginInvalid(response_message(v, code)));
     }
-    if code == NO_ACTIVITY_OR_RISK_CODE {
-        return Err(CheckinError::NoTask(format!(
-            "当前账号没有可领的签到活动（{code}）"
+    if code == GENERIC_SYSTEM_ERROR_CODE {
+        return Err(CheckinError::Failed(format!(
+            "任务面板被拒绝：{}",
+            response_message(v, code)
         )));
     }
     if code != 0 {
@@ -631,10 +634,11 @@ fn parse_checkin_claim(v: &Value) -> Result<ClaimOutcome, CheckinError> {
     if code == LOGIN_INVALID_CODE {
         return Err(CheckinError::LoginInvalid(response_message(v, code)));
     }
-    if code == NO_ACTIVITY_OR_RISK_CODE {
-        return Err(CheckinError::NoTask(
-            "当前账号没有可领的签到活动，或触发临时风控（710010702）".to_string(),
-        ));
+    if code == GENERIC_SYSTEM_ERROR_CODE {
+        return Err(CheckinError::Failed(format!(
+            "签到请求被豆包拒绝：{}",
+            response_message(v, code)
+        )));
     }
     if code != 0 {
         return Err(CheckinError::Failed(format!(
@@ -1254,11 +1258,11 @@ data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_typ
             parse_checkin_detail(&login),
             Err(CheckinError::LoginInvalid(_))
         ));
-        let risk = serde_json::json!({"code": 710010702, "msg": "系统错误"});
-        assert!(matches!(
-            parse_checkin_detail(&risk),
-            Err(CheckinError::NoTask(_))
-        ));
+        let system_error = serde_json::json!({"code": 710010702, "msg": "系统错误", "data": null});
+        match parse_checkin_detail(&system_error) {
+            Err(CheckinError::Failed(msg)) => assert!(msg.contains("710010702")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -1302,6 +1306,11 @@ data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_typ
             parse_checkin_claim(&login),
             Err(CheckinError::LoginInvalid(_))
         ));
+        let system_error = serde_json::json!({"code": 710010702, "msg": "系统错误", "data": null});
+        match parse_checkin_claim(&system_error) {
+            Err(CheckinError::Failed(msg)) => assert!(msg.contains("710010702")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
