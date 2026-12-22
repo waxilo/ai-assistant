@@ -1,9 +1,4 @@
-# Trae Assistant（已停止维护）
+# Trae Assistant
 
-> **本项目已停止维护（2026-11-27）。**
-> Trae 助手无法自动续签（本地凭证过期后只能重新登录），且官方排队严重，已不再使用，
-> 因此不再更新、不再发版（最后版本 `0.1.46`，tag `trae-v0.1.46`，更新通道
-> `traework-latest` 不再写入新产物）。
-
-- 原名 TraeWorkAssistant（更新通道名、Tauri `identifier`、macOS 签名身份都还是旧名字，均已随最后版本冻结）。
-- 仓库里的代码仅供查阅；遇到问题不再修复。
+- 原名 TraeWorkAssistant（更新通道名、Tauri `identifier`、macOS 签名身份都还是旧名字）。
+- 2026-11-27 曾停止维护，后恢复维护并按 workbuddy 助手改造云端池。

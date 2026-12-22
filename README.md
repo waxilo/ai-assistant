@@ -8,7 +8,7 @@ AI 桌面助手相关项目集合（迁移自 TraeWorkAssistant 与 workbuddy-as
 | ---- | ---- | ---- |
 | [workbuddy-assistant](./workbuddy-assistant) | WorkBuddy Assistant | 维护中 |
 | [workbuddy2api](./workbuddy2api) | WorkBuddy 2api（同一套账号体系 + OpenAI 兼容网关） | 维护中 |
-| [trae-assistant](./trae-assistant) | Trae Assistant（原 TraeWorkAssistant，只接管 Trae CN） | **已停止维护** |
+| [trae-assistant](./trae-assistant) | Trae Assistant（原 TraeWorkAssistant，只接管 Trae CN） | 维护中 |
 | [qoder-assistant](./qoder-assistant) | Qoder Assistant（多账号签到、token 自动续签、应用内自动更新） | **已停止维护** |
 | [cred-broker](./cred-broker) | 账号凭证池 + 续签闸（本机 Docker 容器 + 共享 MySQL） | 维护中 |
 
@@ -19,11 +19,12 @@ AI 桌面助手相关项目集合（迁移自 TraeWorkAssistant 与 workbuddy-as
 
 ### 停止维护的应用（2026-11-27）
 
-- **Trae Assistant**（最后版本 `0.1.46`）：无法自动续签，且官方排队严重，已不再使用。
 - **Qoder Assistant**（最后版本 `0.1.42`）：无法签到领积分，已不再使用。
 
-两者**不再更新、不再发版**，也不再有应用内更新；对应 README 只作存档。它们的更新通道
-（`traework-latest` / `qoder-latest`）保留原样，不会再写入新产物。
+Qoder Assistant **不再更新、不再发版**，也不再有应用内更新；对应 README 只作存档。它的更新通道
+（`qoder-latest`）保留原样，不会再写入新产物。
+
+> Trae Assistant 已于 2026-12-22 恢复维护。
 
 ## 应用发布（GitHub Actions）
 
@@ -33,8 +34,8 @@ workbuddy-assistant 与 workbuddy2api 由 CI 构建 **macOS（universal 双架�
 `releases/download/workbuddy-latest/latest.json`，WorkBuddy2api 用
 `releases/download/workbuddy2api-latest/latest.json`（2api 的构建与发版细节见它的 README）。
 
-TraeAssistant（`traework-latest`）与 QoderAssistant（`qoder-latest`）**已停止维护**，不再产出
-新版本；这两个通道只为历史客户端保留。
+TraeAssistant 同样由 CI 构建并发布到 `releases/download/traework-latest/latest.json`。
+QoderAssistant（`qoder-latest`）**已停止维护**，不再产出新版本；该通道只为历史客户端保留。
 
 ### 发版流程
 
@@ -43,8 +44,8 @@ TraeAssistant（`traework-latest`）与 QoderAssistant（`qoder-latest`）**已�
    `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（本包条目）、
    `package.json`、`package-lock.json` 的**顶层与 `packages[""]` 两处**
    （lock 里每个依赖都有 `version`，**不能 replace_all**，要用带 `"name"` 的上下文一次覆盖相邻两处）
-2. 打 tag 推送：`workbuddy-v0.1.78` / `workbuddy2api-v0.2.17` / `doubao2api-v0.1.3`（版本以 tag 为准；
-   `trae-v*` / `qoder-v*` 已停用，不要再打）
+2. 打 tag 推送：`workbuddy-v0.1.78` / `workbuddy2api-v0.2.17` / `doubao2api-v0.1.3` / `trae-v0.1.47`
+   （版本以 tag 为准；`qoder-v*` 已停用，不要再打）
 3. CI 构建两个平台 → 由 `scripts/build-latest.mjs` 用 `.sig` 生成 `latest.json`
    （v2 的 `tauri build` 不产 manifest）→ delete+recreate 各自的固定 tag Release
 
@@ -52,7 +53,7 @@ TraeAssistant（`traework-latest`）与 QoderAssistant（`qoder-latest`）**已�
 
 各应用用**独立的固定 tag**（`workbuddy-latest` / `workbuddy2api-latest`）作为更新通道，
 版本号各自演进、互不干扰——同一个仓库内不会像共用 `releases/latest` 那样串版本。
-已停用的 `traework-latest` / `qoder-latest` 保持原样、不再更新。
+已停用的 `qoder-latest` 保持原样、不再更新。
 
 ### 版本号规则（重要）
 
@@ -63,7 +64,7 @@ TraeAssistant（`traework-latest`）与 QoderAssistant（`qoder-latest`）**已�
 | WorkBuddyAssistant | `0.1.82` | 0.1.x（自身历史） |
 | WorkBuddy2api | `0.2.17` | 0.2.x（自身历史） |
 | Doubao2api | `0.1.3` | 0.1.x（自身历史） |
-| TraeAssistant | `0.1.46`（最终版，停止维护） | 0.1.x（原名 TraeWorkAssistant） |
+| TraeAssistant | `0.1.47` | 0.1.x（原名 TraeWorkAssistant） |
 | QoderAssistant | `0.1.42`（最终版，停止维护） | 从 `0.1.0` 起算 |
 
 > 上面两处（发版流程里的 tag 示例、本表的「当前版本」）**每次发版后都要同步**，
