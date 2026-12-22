@@ -200,6 +200,13 @@ export const IconType = (p: IconProps) => (
   </Svg>
 );
 
+export const IconPower = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 2v10" />
+    <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+  </Svg>
+);
+
 export const IconUpload = (p: IconProps) => (
   <Svg {...p}>
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />

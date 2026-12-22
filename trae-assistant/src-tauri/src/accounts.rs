@@ -450,6 +450,28 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> Result<(), String> {
     write_atomic(&dir.join(settings_path()), &json)
 }
 
+/// 发给界面的账号视图：账号本体 + 来源标记（`local` = 本机登录，`cloud` = 云端同步账号）。
+///
+/// `origin` 不入 `accounts.json`，只作为视图字段随 IPC 返回；删号确认、续签设备等
+/// 前端交互按它分岔（见 [`crate::broker::origin_of`]）。
+#[derive(Serialize, Clone, Debug)]
+pub struct AccountView {
+    #[serde(flatten)]
+    pub account: Account,
+    pub origin: &'static str,
+}
+
+impl AccountView {
+    pub fn of(account: Account) -> Self {
+        let origin = crate::broker::origin_of(&account);
+        AccountView { account, origin }
+    }
+}
+
+pub fn view_accounts(accounts: Vec<Account>) -> Vec<AccountView> {
+    accounts.into_iter().map(AccountView::of).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

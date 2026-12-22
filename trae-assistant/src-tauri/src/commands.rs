@@ -75,8 +75,8 @@ pub(crate) async fn sync_pool_if_bound(dir: &Path, force: bool) {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_accounts(app: tauri::AppHandle) -> Result<Vec<Account>, String> {
-    Ok(accounts::load_accounts(&try_data_dir(&app)?))
+pub fn list_accounts(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>, String> {
+    Ok(accounts::view_accounts(accounts::load_accounts(&try_data_dir(&app)?)))
 }
 
 /// 按需回源补全账号资料（占位名 / 脱敏手机号 → 服务端 `ScreenName` / `NonPlainTextMobile`），
@@ -84,10 +84,10 @@ pub fn list_accounts(app: tauri::AppHandle) -> Result<Vec<Account>, String> {
 ///
 /// 只对资料不全的账号发请求，失败静默保留原值 —— 见 [`crate::profile`]。
 #[tauri::command]
-pub async fn refresh_account_profiles(app: tauri::AppHandle) -> Result<Vec<Account>, String> {
+pub async fn refresh_account_profiles(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>, String> {
     let dir = try_data_dir(&app)?;
     sync_pool_if_bound(&dir, true).await;
-    Ok(crate::profile::sync_profiles(&dir).await)
+    Ok(accounts::view_accounts(crate::profile::sync_profiles(&dir).await))
 }
 
 /// 导入账号（去重后追加）。
@@ -95,44 +95,105 @@ pub async fn refresh_account_profiles(app: tauri::AppHandle) -> Result<Vec<Accou
 /// 前端只负责「它知道的东西」——不该也不需要在浏览器里编 `id`：候选记录一律先过
 /// [`accounts::normalize`] 补齐 `id` / `user_id` / `created_at`，再按手机号或 token 去重。
 #[tauri::command]
-pub async fn import_accounts(app: tauri::AppHandle, accounts: Vec<Account>) -> Result<Vec<Account>, String> {
+pub async fn import_accounts(app: tauri::AppHandle, accounts: Vec<Account>) -> Result<Vec<accounts::AccountView>, String> {
     let dir = try_data_dir(&app)?;
     let mut list = accounts::load_accounts(&dir);
+    // 绑了池：新导入的账号撞上云端墓碑（删掉后重新登录）得先对齐身份、再点名复活 ——
+    // 服务端墓碑「不点名不复活」，否则同一个账号会在有效和已删除里各出现一条。
+    let mut revives: Vec<(String, String)> = Vec::new();
     for mut a in accounts {
         accounts::normalize(&mut a);
-        // 按手机号（优先）或 token 去重；已存在则不重复添加
-        if accounts::contains_equivalent(&list, &a) {
+        // 按手机号（优先）或 token 去重；已存在则只在来源票更新时换票（重新登录 / 重新授权）
+        if let Some(idx) = list
+            .iter()
+            .position(|x| accounts::contains_equivalent(std::slice::from_ref(x), &a))
+        {
+            let existing = &mut list[idx];
+            if a.token != existing.token && crate::renew::is_newer(&a.token, &existing.token) {
+                existing.token = a.token.clone();
+                if a.user_id.is_some() {
+                    existing.user_id = a.user_id.clone();
+                }
+                if a.refresh_token.is_some() {
+                    existing.refresh_token = a.refresh_token.clone();
+                }
+                if a.expires_at.is_some() {
+                    existing.expires_at = a.expires_at;
+                }
+                if a.refresh_expires_at.is_some() {
+                    existing.refresh_expires_at = a.refresh_expires_at;
+                }
+                if a.device_id.is_some() {
+                    existing.device_id = a.device_id.clone();
+                }
+                if a.machine_id.is_some() {
+                    existing.machine_id = a.machine_id.clone();
+                }
+                if a.phone.is_some() {
+                    existing.phone = a.phone.clone();
+                }
+                if existing.name.trim().is_empty() && !a.name.trim().is_empty() {
+                    existing.name = a.name.clone();
+                }
+                existing.invalidated_at = None;
+                existing.renew_blocked_until = None;
+                // 重新登录 = 可能撞上云端墓碑：先对齐身份，下一轮同步点名复活
+                if broker::bound() {
+                    let key = broker::with_tombstone_identity(existing);
+                    revives.push((existing.id.clone(), key));
+                }
+            }
             continue;
+        }
+        if broker::bound() {
+            let key = broker::with_tombstone_identity(&mut a);
+            revives.push((a.id.clone(), key));
         }
         list.push(a);
     }
     accounts::save_accounts(&dir, &list)?;
+    for (id, key) in revives {
+        broker::note_reviving(&id);
+        broker::cancel_pending_deletion(&key);
+    }
     // 绑了凭证池就立刻整池同步一轮，把新账号推上去，别的机器才能接手
     if broker::bound() {
         let _ = broker::sync(&dir, true).await;
     }
-    Ok(list)
+    Ok(accounts::view_accounts(list))
 }
 
 #[tauri::command]
-pub fn remove_account(app: tauri::AppHandle, id: String) -> Result<Vec<Account>, String> {
+pub fn remove_account(app: tauri::AppHandle, id: String) -> Result<Vec<accounts::AccountView>, String> {
     let dir = try_data_dir(&app)?;
     let list = accounts::load_accounts(&dir);
+    let Some(victim) = list.iter().find(|a| a.id == id).cloned() else {
+        return Err("账号不存在".into());
+    };
+    // 主表删除只动本机这一份：云端副本删掉不影响云端池（下次同步可能又拉回来）；
+    // 本机账号则记一笔「待删除」，下一次同步的并集不会把它从云端原样加回来。
+    // 云端池本身的删除走 `broker_delete_cloud_account`（按 key），不经这里。
+    let local_removal_only = broker::origin_of(&victim) == "cloud";
     let kept: Vec<_> = list.into_iter().filter(|a| a.id != id).collect();
     accounts::save_accounts(&dir, &kept)?;
-    Ok(kept)
+    if !local_removal_only {
+        broker::note_deleted_account(&victim);
+    }
+    Ok(accounts::view_accounts(kept))
 }
 
 /// 扫描本机 Trae CN 已登录账号，返回「可导入」列表（不含已在库里的）。
 #[tauri::command]
-pub fn discover_local(app: tauri::AppHandle) -> Result<Vec<Account>, String> {
+pub fn discover_local(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>, String> {
     let dir = try_data_dir(&app)?;
     let existing = accounts::load_accounts(&dir);
-    Ok(trae_auth::discover_local_accounts()
-        .into_iter()
-        .map(Account::from)
-        .filter(|a| !accounts::contains_equivalent(&existing, a))
-        .collect())
+    Ok(accounts::view_accounts(
+        trae_auth::discover_local_accounts()
+            .into_iter()
+            .map(Account::from)
+            .filter(|a| !accounts::contains_equivalent(&existing, a))
+            .collect(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,17 +1162,107 @@ pub async fn broker_link(app: tauri::AppHandle, uuid: String) -> Result<broker::
     broker::link(&try_data_dir(&app)?, &uuid).await
 }
 
-/// 解绑：摘掉本地 uuid，并删掉本机「与云端一致」的账号（**云端那一池保留**）。
-/// 见 `broker::unbind` 的注释。
+/// 解绑：摘掉本地 uuid，**云端那一池保留**；本机移除与云端重复的凭证，只留本机独有的。
+/// 拿不到云端那一池时返回 Err 且保留本地绑定 —— 见 `broker::unbind` 的注释。
 #[tauri::command]
-pub async fn broker_unbind(app: tauri::AppHandle) -> Result<broker::BrokerStatus, String> {
-    broker::unbind(&try_data_dir(&app)?).await
+pub async fn broker_unbind() -> Result<broker::BrokerStatus, String> {
+    broker::unbind().await
 }
 
-/// 只读状态：绑没绑、uuid、云端版本、上次同步时刻、上次错误。无副作用。
+/// 只读状态：绑没绑、uuid、云端版本、上次同步时刻、上次错误、本机是不是续签设备。
+/// 无副作用。
 #[tauri::command]
 pub fn broker_state() -> broker::BrokerStatus {
     broker::status()
+}
+
+/// 把本机设为这一池的续签设备（云端账号只由它续签）。
+#[tauri::command]
+pub async fn broker_claim_renewer() -> Result<broker::BrokerStatus, String> {
+    broker::claim_renewer().await
+}
+
+/// 取消本机续签设备身份。10 秒内没有新设备认领，本机自动恢复（见 `broker::release_renewer`）。
+#[tauri::command]
+pub async fn broker_release_renewer() -> Result<broker::BrokerStatus, String> {
+    broker::release_renewer().await
+}
+
+/// 「云端账号」弹窗的数据源：**直接读云端那一池**（缓存 60 秒，`force` 强制刷新）。
+///
+/// 与主表的「云端副本」无关：后者是同步投影，云端池在别处刚发生的增删要等下一轮
+/// 同步才会反映到主表里，而这里打开弹窗就能看见。
+#[tauri::command]
+pub async fn broker_cloud_snapshot(force: bool) -> Result<broker::CloudSnapshot, String> {
+    broker::cloud_snapshot(force).await
+}
+
+/// 从云端池删除一条（按 key）：本机有副本就一起移除，并把 key 记进待删除，
+/// 下一轮同步提交时服务端记墓碑。**不要求本机存在这条账号**。
+#[tauri::command]
+pub fn broker_delete_cloud_account(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<Option<broker::CloudSnapshot>, String> {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return Err("缺少账号标识".into());
+    }
+    if !broker::bound() {
+        return Err("本机未绑定凭证池".into());
+    }
+    let dir = try_data_dir(&app)?;
+    let mut accounts = accounts::load_accounts(&dir);
+    let before = accounts.len();
+    accounts.retain(|a| broker::item_key_of(a).trim() != key);
+    if accounts.len() != before {
+        accounts::save_accounts(&dir, &accounts)?;
+    }
+    broker::note_deleted_key(&key);
+    // 就地更新缓存：界面立刻看到它进了「已删除」，不必再打一趟云端
+    broker::cache_mark_deleted(&key);
+    Ok(broker::cached_snapshot())
+}
+
+/// 从「已删除」里恢复一条：优先用**云端刚读到的**墓碑重建本机账号，
+/// 等下一轮同步随整池 PUT 复活。
+#[tauri::command]
+pub fn broker_restore_account(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<Option<broker::CloudSnapshot>, String> {
+    let Some(tomb) = broker::find_cloud_tombstone(&key) else {
+        return Err("这条已删除记录不在了（可能已被别的机器恢复）".into());
+    };
+    let dir = try_data_dir(&app)?;
+    let mut accounts = accounts::load_accounts(&dir);
+    if let Some(existing) = accounts
+        .iter()
+        .find(|a| broker::item_key_of(a).trim() == key.trim())
+    {
+        // 本机已经有这条（典型：账号在云端被删后，本机又登录 / 导入了同一个它）：
+        // 不再报「已经在列表里」了事 —— 服务端墓碑不点名不复活，必须留一笔 revive，
+        // 下一次同步才翻得开。
+        let existing_id = existing.id.clone();
+        broker::note_reviving(&existing_id);
+        broker::cancel_pending_deletion(&key);
+        broker::take_tombstone(&key);
+        broker::cache_mark_revived(&key);
+        return Ok(broker::cached_snapshot());
+    }
+    let acct = broker::account_from_item(&tomb);
+    let new_id = acct.id.clone();
+    accounts.push(acct);
+    accounts::save_accounts(&dir, &accounts)?;
+    // 线上它还是墓碑：先登记成云端来源 + 恢复保护，再移出「已删除」。
+    // 顺序不能反：保护没落盘就丢了墓碑，下一轮同步会把它当成「云端已删」再剪一次。
+    broker::mark_cloud_member(&new_id);
+    broker::note_reviving(&new_id);
+    // 刚删又恢复：撤掉待删除，否则本轮提交照样漏掉它
+    broker::cancel_pending_deletion(&key);
+    broker::take_tombstone(&key);
+    broker::cache_mark_revived(&key);
+    Ok(broker::cached_snapshot())
 }
 
 /// 手动跑一轮**双向**整池同步：云端新票并进本机、本机新票回写云端、

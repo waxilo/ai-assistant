@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { LogEntry } from "./types";
+import type { Account, LogEntry } from "./types";
 import { IconUser } from "./components/Icons";
 
 /**
@@ -44,6 +44,19 @@ export function accountLabel(name: string, phone?: string | null): string {
   const n = maskPhone(name);
   const p = phone ? maskPhone(phone) : "";
   return p && p !== n ? `${n}（${p}）` : n;
+}
+
+/**
+ * 跨机认人的锚点，与后端 `broker::item_key_of` 同口径：手机号 → 昵称 → 本地 id。
+ * 用来把云端池里的一条对到本机这条（只做展示对照，比如读本机积分）。
+ */
+export function accountKey(a: Account): string {
+  return a.phone?.trim() || a.name.trim() || a.id;
+}
+
+/** 续签链（refresh token）已过期 = 只能重新登录，自动续签救不回来 */
+export function needsRelogin(rtExpiresAt?: number | null): boolean {
+  return rtExpiresAt != null && rtExpiresAt <= Date.now();
 }
 
 /**
@@ -199,9 +212,12 @@ export function logStatus(l: LogEntry): { tone: DotTone; label: string } {
 export function AccountCell({
   name,
   phone,
+  badge,
 }: {
   name: string;
   phone?: string | null;
+  /** 名称行尾的可选徽标（如账号来源：云端同步） */
+  badge?: ReactNode;
 }) {
   const initial = /^\d/.test(name) ? null : name.slice(0, 1);
   const shown = maskPhone(name);
@@ -210,7 +226,10 @@ export function AccountCell({
     <div className="ac-cell-name">
       <span className="ac-avatar">{initial ?? <IconUser size={16} />}</span>
       <div className="ac-id">
-        <span className="ac-name">{shown}</span>
+        <span className="ac-name">
+          {shown}
+          {badge}
+        </span>
         {alt && alt !== shown && <span className="ac-phone">{alt}</span>}
       </div>
     </div>

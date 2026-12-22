@@ -13,6 +13,11 @@ export interface Account {
   created_at: string;
   /** 积分快照（供「智能接管」选号：先扣谁的额度） */
   credit_snapshot?: CreditSnapshot | null;
+  /**
+   * 来源标记（后端视图字段，不落 `accounts.json`）：
+   * `local` = 本机登录的账号，`cloud` = 从云端凭证池同步来的账号。
+   */
+  origin?: "local" | "cloud";
 }
 
 /**
@@ -22,7 +27,7 @@ export interface Account {
  * 早期这里硬编码 `id: ""`，结果 `checkin_one(a.id)` / `remove_account(a.id)` /
  * `statuses[a.id]` 全靠 id 匹配，两个空 id 就会永远命中同一个账号。
  */
-export type NewAccount = Omit<Account, "id" | "created_at">;
+export type NewAccount = Omit<Account, "id" | "created_at" | "origin">;
 
 /**
  * 账号**已有积分**快照（来自 Trae CN 的 `ide_user_ent_usage` 额度用量接口，
@@ -189,8 +194,43 @@ export interface BrokerStatus {
   error: string | null;
   /** 正在同步：长请求期间界面不至于显示成「从未同步」 */
   syncing: boolean;
-  /** 最近一次解绑从本机删除的「与云端一致」账号数（平时为 0，仅解绑结果反馈） */
-  removed_local?: number;
+  /** 本机的组合 id（客户端类型 + 机器标识），与池上的 `renewer` 比对 */
+  self_id: string;
+  /** 池上当前的续签设备；null 且 `renewer_known` = 确实没有设备认领 */
+  renewer: string | null;
+  /** 是否已经问过池：false 时显示「同步后可知」，不要把 null 当成「没有」 */
+  renewer_known: boolean;
+  /** 本机是不是续签设备（只有它续签云端同步账号） */
+  is_renewer: boolean;
+  /** 取消续签的宽限截止（毫秒）；宽限内没有新设备，本机会自动写回去 */
+  grace_until: number | null;
+}
+
+/** 云端池里的一条：**直接来自云端**，不是主表里的「云端副本」投影。不含令牌 */
+export interface CloudAccount {
+  /** 跨机身份锚点（手机号 → 昵称 → 本地 id），删除 / 恢复都用它 */
+  key: string;
+  name: string;
+  phone: string;
+  /** 访问票到期（毫秒）；字段缺失时后端从票里折算 */
+  expires_at: number | null;
+  rt_expires_at: number | null;
+  updated_at: number | null;
+  /** 只在「已删除」里出现 */
+  deleted_at: number | null;
+}
+
+/** 一次读取云端池的结果（可能来自缓存） */
+export interface CloudSnapshot {
+  uuid: string;
+  accounts: CloudAccount[];
+  deleted: CloudAccount[];
+  version: number | null;
+  /** 这份读数入缓存的时刻（毫秒） */
+  fetched_at: number;
+  /** true = 这次没打通云端，返回的是旧缓存（原因在 error） */
+  stale: boolean;
+  error: string | null;
 }
 
 /** 上传 / 绑定的结果：uuid 是唯一要展示给用户复制的东西 */
@@ -222,6 +262,8 @@ export interface SyncReport {
   failed: number;
   /** 本机签不动的账号数（链绑在别的设备），不拖停整池 */
   blocked: number;
+  /** 本机**故意没续**的云端账号数（本机不是续签设备）：不算失败 */
+  deferred_cloud: number;
   version: number | null;
   message: string;
 }

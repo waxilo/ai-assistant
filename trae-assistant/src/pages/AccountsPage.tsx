@@ -1,6 +1,15 @@
-import { Fragment, memo, useMemo, useState } from "react";
-import type { Account, AcctStatus, BrokerStatus, CreditPackage } from "../types";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  Account,
+  AcctStatus,
+  BrokerStatus,
+  CloudAccount,
+  CloudSnapshot,
+  CreditPackage,
+} from "../types";
 import {
+  accountKey,
+  accountLabel,
   AccountCell,
   EmptyState,
   StatusDot,
@@ -8,8 +17,10 @@ import {
   daysUntil,
   formatCredits,
   maskToken,
+  needsRelogin,
   tokenCountdown,
 } from "../common";
+import { brokerCloudSnapshot, brokerRestoreAccount, brokerSyncNow } from "../api";
 import { Dialog } from "../components/Dialog";
 import {
   IconUsers,
@@ -25,6 +36,8 @@ import {
   IconCircleCheck,
   IconBolt,
   IconChevron,
+  IconPower,
+  IconShield,
 } from "../components/Icons";
 
 /**
@@ -56,6 +69,16 @@ interface Props {
   onBrokerUnbind: () => void;
   /** 手动双向同步：本机新票/新账号推上去，云端新票/新账号拉下来 */
   onBrokerSync: () => void;
+  /** 把本机设为这一池的续签设备 */
+  onBrokerClaim: () => void;
+  /** 取消本机续签身份（10 秒内没有新设备接手会自动恢复） */
+  onBrokerRelease: () => void;
+  /** 只刷新凭证池状态（宽限倒计时轮询用） */
+  onRefreshBroker: () => void;
+  /** 云端池删除（按 key）：确认 + 调后端，返回更新后的云端读数；null = 取消/失败 */
+  onRemoveCloud: (key: string, label: string) => Promise<CloudSnapshot | null>;
+  /** 重拉本机账号列表（恢复云端账号后调用） */
+  reload: () => Promise<void>;
 }
 
 /** 毫秒时间戳 → 人话的「多久之前」。 */
@@ -108,29 +131,51 @@ function syncNote(status: BrokerStatus | null): string {
 function PoolBar({
   status,
   accountCount,
+  cloudCount,
   busy,
   onUpload,
   onLink,
   onUnbind,
   onSync,
+  onClaim,
+  onRelease,
+  onRefreshBroker,
+  onOpenCloud,
 }: {
   status: BrokerStatus | null;
+  /** 本机账号数（上传 / 简介都按这个数说） */
   accountCount: number;
+  /** 云端池在线条数（直接读云端；null = 还没读到） */
+  cloudCount: number | null;
   busy: boolean;
   onUpload: () => void;
   onLink: () => void;
   onUnbind: () => void;
   onSync: () => void;
+  /** 把本机设为这一池的续签设备（云端写入本机组合 id） */
+  onClaim: () => void;
+  /** 取消本机续签身份；10 秒内没有新设备接手会自动写回 */
+  onRelease: () => void;
+  /** 只刷新凭证池状态（宽限倒计时轮询用） */
+  onRefreshBroker: () => void;
+  /** 打开「云端账号」弹窗（在线 / 已删除都在里面） */
+  onOpenCloud: () => void;
 }) {
   const uuid = status?.uuid ?? null;
   const bound = Boolean(status?.bound && uuid);
+  const renewer = renewerInfo(status, bound);
+  const graceLeft = useGraceCountdown(status?.grace_until ?? null, onRefreshBroker);
 
   const note = (() => {
     // 错误优先：出过错的绑定状态比「已绑定」更该被看见
     if (status?.error) return status.error;
-    if (bound) return `与云端共用这 ${accountCount} 个账号${syncNote(status)}`;
-    if (accountCount === 0) return "本机还没有账号，可直接绑定已有的云端凭证池。";
-    return `把本机 ${accountCount} 个账号上传到云端，其他设备绑定同一 uuid 即可共用`;
+    if (bound) {
+      return `本机 ${accountCount} 个账号与云端共用${syncNote(status)}`;
+    }
+    if (accountCount === 0) {
+      return "绑定别的机器上的池即可接入账号。";
+    }
+    return `上传本机 ${accountCount} 个账号，供其他机器绑定共用`;
   })();
 
   return (
@@ -144,6 +189,21 @@ function PoolBar({
       <span className={`pool-bar-note${status?.error ? " err" : ""}`} title={note}>
         {note}
       </span>
+      {renewer && (
+        <span
+          className={`pool-renewer ${renewer.tone}`}
+          title={
+            graceLeft != null
+              ? `${renewer.title}；已取消续签，${graceLeft} 秒内没有新设备接手会自动恢复`
+              : renewer.title
+          }
+        >
+          {renewer.label}
+          {graceLeft != null && (
+            <em className="pool-renewer-grace">{graceLeft}s 后自动恢复</em>
+          )}
+        </span>
+      )}
       <span className="pool-bar-actions">
         {bound && uuid ? (
           <>
@@ -152,16 +212,51 @@ function PoolBar({
               className="btn small"
               disabled={busy}
               onClick={onSync}
-              title="立即与云端双向同步；同步锁在别的机器手里时会跳过"
+              title="与云端双向同步"
             >
               <IconSwap size={13} />
               同步
             </button>
+            {/* 云端列表的独立入口：在线与已删除都在弹窗里，和主表互不影响 */}
+            <button
+              className="btn small ghost"
+              disabled={busy}
+              onClick={onOpenCloud}
+              title="查看 / 管理云端账号"
+            >
+              <IconCloud size={13} />
+              云端账号{cloudCount == null ? "" : ` ${cloudCount}`}
+            </button>
+            {renewer?.tone === "self" ? (
+              <button
+                className="btn small ghost"
+                disabled={busy}
+                onClick={onRelease}
+                title="云端清空续签设备；10 秒内没有新设备接手，本机自动恢复"
+              >
+                <IconPower size={13} />
+                取消本机续签
+              </button>
+            ) : renewer ? (
+              <button
+                className="btn small ghost"
+                disabled={busy}
+                onClick={onClaim}
+                title={
+                  renewer.tone === "other"
+                    ? "这一池的续签设备是另一台机器；要换过来，先在那台机器上取消续签"
+                    : "把本机设为这一池的续签设备：云端同步账号将由本机续签"
+                }
+              >
+                <IconShield size={13} />
+                设为本机续签
+              </button>
+            ) : null}
             <button
               className="btn small danger"
               disabled={busy}
               onClick={onUnbind}
-              title="解除本机绑定，云端保留；已上传的账号会从本机删除"
+              title="摘掉本机绑定，云端那一池保留"
             >
               <IconUnlink size={13} />
               解绑
@@ -176,7 +271,7 @@ function PoolBar({
               title={
                 accountCount === 0
                   ? "本机还没有账号可上传"
-                  : "在云端新建一池并放入本机账号，之后会给你一串 uuid"
+                  : "新建一池并上传本机账号"
               }
             >
               <IconUpload size={13} />
@@ -191,6 +286,82 @@ function PoolBar({
       </span>
     </div>
   );
+}
+
+/**
+ * 续签设备的短标签：完整组合 id 在 `title` 里，界面上只给「本机 / 其他机器 / 未指定」。
+ *
+ * 一个池只认一个组合 id（客户端类型 + 机器标识），所以这一栏说的是**整池**的事：
+ * 云端同步账号由谁续签。本机登录的账号不受它影响（自己登的自己续）。
+ */
+function renewerInfo(
+  status: BrokerStatus | null,
+  bound: boolean
+): { label: string; title: string; tone: "self" | "other" | "none" | "unknown" } | null {
+  if (!status || !bound) return null;
+  if (!status.renewer_known) {
+    return {
+      label: "续签设备：同步后可知",
+      title: "本机还没跟云端同步过，暂时不知道这一池谁在续签",
+      tone: "unknown",
+    };
+  }
+  if (status.is_renewer) {
+    return {
+      label: "续签设备：本机",
+      title: `本机组合 id：${status.self_id}`,
+      tone: "self",
+    };
+  }
+  if (status.renewer) {
+    return {
+      label: "续签设备：其他机器",
+      title: `池上的续签设备是 ${status.renewer}；云端同步账号由它续签`,
+      tone: "other",
+    };
+  }
+  return {
+    label: "续签设备：未指定",
+    title:
+      "没有设备认领这一池：云端同步账号暂不续签（本机登录的账号不受影响）",
+    tone: "none",
+  };
+}
+
+/**
+ * 取消续签后的 10 秒倒计时：返回剩余秒数（没有宽限期时 `null`），并在到期前后轮询状态。
+ *
+ * 为什么要在前端轮询：宽限结束会发生两种事（本机自动写回 / 新设备接走后 409），
+ * 都由后端那支定时任务更新内存；界面不主动问就还停在「未指定」。
+ */
+function useGraceCountdown(
+  graceUntil: number | null,
+  onRefresh: () => void
+): number | null {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (graceUntil == null) return;
+    const timer = window.setInterval(() => tick((n) => n + 1), 500);
+    return () => window.clearInterval(timer);
+  }, [graceUntil]);
+  useEffect(() => {
+    if (graceUntil == null) return;
+    let alive = true;
+    const poll = async () => {
+      // 宽限结束后再问两三跳：写回是 10 秒整才发出的，内存更新还要一个来回
+      while (alive && Date.now() < graceUntil + 5000) {
+        await new Promise((r) => window.setTimeout(r, 1500));
+        if (!alive) return;
+        onRefresh();
+      }
+    };
+    void poll();
+    return () => {
+      alive = false;
+    };
+  }, [graceUntil, onRefresh]);
+  if (graceUntil == null) return null;
+  return Math.max(0, Math.ceil((graceUntil - Date.now()) / 1000));
 }
 
 /** 读 JWT 载荷里的 `exp`（秒）。不是 JWT / 解不出来 / 载荷里没有 → `null`。 */
@@ -312,10 +483,82 @@ function AccountsPage({
   onBrokerLink,
   onBrokerUnbind,
   onBrokerSync,
+  onBrokerClaim,
+  onBrokerRelease,
+  onRefreshBroker,
+  onRemoveCloud,
+  reload,
 }: Props) {
   // 资源包列表弹窗：单个账号（行内点击）或全部账号（总积分卡点击）
   const [pkgAccount, setPkgAccount] = useState<Account | null>(null);
   const [pkgAllOpen, setPkgAllOpen] = useState(false);
+  // 「云端账号」弹窗是否打开（云端账号 / 已删除都在它里面）
+  const [showCloud, setShowCloud] = useState(false);
+  // 云端池的读数：**直接来自云端**（缓存 60 秒），不是主表「云端副本」的过滤结果
+  const [cloudSnap, setCloudSnap] = useState<CloudSnapshot | null>(null);
+  const [cloudErr, setCloudErr] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+
+  const refreshCloud = useCallback(
+    async (force: boolean) => {
+      if (!brokerStatus?.bound) {
+        setCloudSnap(null);
+        setCloudErr("");
+        return;
+      }
+      setCloudBusy(true);
+      try {
+        const snap = await brokerCloudSnapshot(force);
+        setCloudSnap(snap);
+        setCloudErr(
+          snap.stale && snap.error
+            ? `云端暂时没连上，显示的是 ${sinceMs(snap.fetched_at)}的缓存：${snap.error}`
+            : ""
+        );
+      } catch (e) {
+        // 读不到就保留上一次成功的列表，只把原因说出来
+        setCloudErr(String(e));
+      } finally {
+        setCloudBusy(false);
+      }
+    },
+    [brokerStatus?.bound]
+  );
+
+  // 绑定状态 / 同步版本变化时重读：版本变了说明刚同步过，强制绕过缓存
+  const cloudVer = useRef<number | null | undefined>(undefined);
+  useEffect(() => {
+    const v = brokerStatus?.version ?? null;
+    const changed = cloudVer.current !== undefined && cloudVer.current !== v;
+    cloudVer.current = v;
+    void refreshCloud(changed);
+  }, [brokerStatus?.bound, brokerStatus?.version, refreshCloud]);
+
+  const openCloud = () => {
+    setShowCloud(true);
+    void refreshCloud(true);
+  };
+
+  const deleteCloud = async (a: CloudAccount) => {
+    const snap = await onRemoveCloud(a.key, accountLabel(a.name, a.phone));
+    if (snap) {
+      setCloudSnap(snap);
+      setCloudErr("");
+    }
+  };
+
+  const restoreCloud = async (key: string) => {
+    const snap = await brokerRestoreAccount(key);
+    if (snap) setCloudSnap(snap);
+    await reload();
+    // 提交复活 + 刷新：后台跑，成功后会带回新的池版本，上面的 effect 再强制读一次云端
+    void brokerSyncNow()
+      .then(() => {
+        void onRefreshBroker();
+        return reload();
+      })
+      .catch(() => {});
+  };
   const stats = useMemo(() => {
     const total = accounts.length;
     const checked = accounts.filter((a) => statuses[a.id]?.checked_in).length;
@@ -372,13 +615,35 @@ function AccountsPage({
     <PoolBar
       status={brokerStatus}
       accountCount={accounts.length}
+      cloudCount={cloudSnap?.accounts.length ?? null}
       busy={brokerBusy}
       onUpload={onBrokerUpload}
       onLink={onBrokerLink}
       onUnbind={onBrokerUnbind}
       onSync={onBrokerSync}
+      onClaim={onBrokerClaim}
+      onRelease={onBrokerRelease}
+      onRefreshBroker={onRefreshBroker}
+      onOpenCloud={openCloud}
     />
   );
+
+  // 云端弹窗在空态与正常态都要能打开：池栏入口指向它，全部账号删光之后
+  // 也还能从中恢复墓碑
+  const cloudDialog = showCloud ? (
+    <CloudAccountsDialog
+      status={brokerStatus}
+      snapshot={cloudSnap}
+      error={cloudErr}
+      busy={cloudBusy}
+      localAccounts={accounts}
+      statuses={statuses}
+      onClose={() => setShowCloud(false)}
+      onRefresh={() => void refreshCloud(true)}
+      onDelete={deleteCloud}
+      onRestore={restoreCloud}
+    />
+  ) : null;
 
   return (
     <>
@@ -502,7 +767,20 @@ function AccountsPage({
                 return (
                   <tr key={a.id}>
                     <td>
-                      <AccountCell name={a.name} phone={a.phone} />
+                      <AccountCell
+                        name={a.name}
+                        phone={a.phone}
+                        badge={
+                          a.origin === "cloud" ? (
+                            <span
+                              className="badge badge-idle"
+                              title="云端副本：这里的删除只移除本机这一份，云端池在「云端账号」里管理"
+                            >
+                              云端
+                            </span>
+                          ) : undefined
+                        }
+                      />
                     </td>
                     <td className="num" title={cellTitle}>
                       <span
@@ -581,7 +859,11 @@ function AccountsPage({
                         </button>
                         <button
                           className="btn small danger"
-                          title="从本地账号池里移除"
+                          title={
+                            a.origin === "cloud"
+                              ? "删除本机副本（云端池不受影响）"
+                              : "删除账号"
+                          }
                           onClick={() => onRemove(a)}
                         >
                           <IconTrash size={14} />
@@ -630,7 +912,223 @@ function AccountsPage({
           <PkgListAll accounts={accounts} statuses={statuses} onRefresh={onRefreshAccountStatus} />
         </Dialog>
       )}
+
+      {cloudDialog}
     </>
+  );
+}
+
+/**
+ * 「云端账号」弹窗：**直接读云端池**的独立视图，不是主表「云端副本」的过滤结果。
+ *
+ * - 数据源 `GET /v1/pool/{uuid}`（后端缓存 60 秒，打开弹窗 / 同步后强制刷新）；
+ *   云端正发生的增删不必等本机下一轮同步就能看见。
+ * - 在线：查看；**续签设备**还能从云端池逻辑删除。
+ * - 已删除：云端墓碑，**续签设备**可以恢复。
+ *
+ * 写操作（删除 / 恢复）只对续签设备开放：其他设备进来看，按钮一概没有。
+ * 「积分」一列是本机副本的旁注（按 key 对照到本机副本才有），列表本身不依赖本机账号。
+ */
+function CloudAccountsDialog({
+  status,
+  snapshot,
+  error,
+  busy,
+  localAccounts,
+  statuses,
+  onClose,
+  onRefresh,
+  onDelete,
+  onRestore,
+}: {
+  status: BrokerStatus | null;
+  snapshot: CloudSnapshot | null;
+  error: string;
+  busy: boolean;
+  /** 只用于「积分」对照：按 key 找到本机副本才显示读数 */
+  localAccounts: Account[];
+  statuses: Record<string, AcctStatus>;
+  onClose: () => void;
+  onRefresh: () => void;
+  onDelete: (a: CloudAccount) => Promise<void>;
+  onRestore: (key: string) => Promise<void>;
+}) {
+  // 云端池的写操作（删除 / 恢复）只给续签设备；其他设备在这份列表里只能查看
+  const canManage = status?.is_renewer ?? false;
+  const [tab, setTab] = useState<"live" | "deleted">("live");
+  const [err, setErr] = useState("");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const live = snapshot?.accounts ?? [];
+  const deleted = snapshot?.deleted ?? [];
+
+  const restore = async (key: string) => {
+    setBusyKey(key);
+    setErr("");
+    try {
+      await onRestore(key);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const note = err || error;
+
+  return (
+    <Dialog
+      size="lg"
+      icon={<IconCloud size={16} />}
+      title="云端账号"
+      subtitle="直接读取云端凭证池（缓存 60 秒），与主表的本机副本无关。"
+      onClose={onClose}
+      footer={
+        <button className="btn" onClick={onClose}>
+          关闭
+        </button>
+      }
+    >
+      <div className="cloud-dialog-bar">
+        <button
+          className="btn small ghost"
+          disabled={busy}
+          onClick={onRefresh}
+          title="重新读取云端池（跳过缓存）"
+        >
+          {busy ? "读取中…" : "刷新"}
+        </button>
+        <span className="pool-bar-actions">
+          <button
+            className={"btn small" + (tab === "live" ? " primary" : " ghost")}
+            onClick={() => setTab("live")}
+          >
+            账号 {snapshot ? live.length : "…"}
+          </button>
+          <button
+            className={"btn small" + (tab === "deleted" ? " primary" : " ghost")}
+            onClick={() => setTab("deleted")}
+          >
+            已删除 {snapshot ? deleted.length : "…"}
+          </button>
+        </span>
+      </div>
+
+      {note && <p className="note danger">{note}</p>}
+
+      <div className="cloud-list-body">
+        {snapshot === null ? (
+          <p className="note">加载中…</p>
+        ) : tab === "live" ? (
+          live.length === 0 ? (
+            <p className="note">云端池里还没有账号。</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th className="num">积分</th>
+                    <th>Token 过期</th>
+                    {canManage && <th className="col-actions">操作</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {live.map((a) => {
+                    // 只做展示对照：云端条目按 key 对到本机副本才有积分读数
+                    const local = localAccounts.find((x) => accountKey(x) === a.key);
+                    const cr = local ? creditsOf(local, statuses) : null;
+                    const tok = tokenCountdown(a.expires_at);
+                    return (
+                      <tr key={a.key}>
+                        <td>
+                          <AccountCell name={a.name} phone={a.phone} />
+                        </td>
+                        <td className="num">
+                          {cr && cr.unlimited ? (
+                            "不限"
+                          ) : cr && cr.value != null ? (
+                            formatCredits(cr.value)
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                        <td>
+                          {needsRelogin(a.rt_expires_at) ? (
+                            <span className="sub bad" title="登录已失效，需重新登录">
+                              需重新登录
+                            </span>
+                          ) : tok.text === "—" ? (
+                            <span className="muted">—</span>
+                          ) : (
+                            <span
+                              className={"sub" + (tok.expired ? " bad" : "")}
+                              title={tok.expired ? `已于 ${tok.at} 过期` : `${tok.at} 过期`}
+                            >
+                              {tok.text}
+                            </span>
+                          )}
+                        </td>
+                        {canManage && (
+                          <td className="col-actions">
+                            <div className="ac-cell-actions">
+                              <button
+                                className="icon-btn icon-danger"
+                                title="从云端池删除（可在「已删除」里恢复）"
+                                onClick={() => void onDelete(a)}
+                              >
+                                <IconTrash size={16} />
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : deleted.length === 0 ? (
+          <p className="note">没有已删除的账号。</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>账号</th>
+                  <th>手机号</th>
+                  <th>删除时间</th>
+                  {canManage && <th className="col-actions">操作</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {deleted.map((it) => (
+                  <tr key={it.key}>
+                    <td>{it.name || it.key}</td>
+                    <td>{it.phone || <span className="muted">—</span>}</td>
+                    <td className="num-muted">
+                      {it.deleted_at ? sinceMs(it.deleted_at) : "未知"}
+                    </td>
+                    {canManage && (
+                      <td className="col-actions">
+                        <button
+                          className="btn small"
+                          disabled={busyKey !== null}
+                          onClick={() => void restore(it.key)}
+                        >
+                          {busyKey === it.key ? "恢复中…" : "恢复"}
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </Dialog>
   );
 }
 

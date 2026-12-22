@@ -1259,6 +1259,82 @@ body.modal-open .content {
   user-select: all;
 }
 
+/* 续签设备：一池一个组合 id。本机 = 绿，未指定 / 未知 = 橙（云端账号没人续签） */
+.pool-renewer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pool-renewer.self {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+  color: var(--ok-d);
+}
+.pool-renewer.none,
+.pool-renewer.unknown {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--warn-d);
+}
+.pool-renewer-grace {
+  font-style: normal;
+  font-variant-numeric: var(--tnum);
+  opacity: 0.85;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-idle {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+/* 云端账号弹窗顶部：左「刷新」，右「账号 / 已删除」切换 */
+.cloud-dialog-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+/* 内容槽固定高度：账号数量变化只让表格内部滚动，空态/加载态也不塌 */
+.cloud-list-body {
+  display: flex;
+  flex-direction: column;
+  height: clamp(200px, calc(86vh - 230px), 340px);
+  min-height: 0;
+}
+.cloud-list-body .table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden auto;
+}
+.cloud-list-body > .note {
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+}
+
 /* ── 窄窗口适配 ───────────────────────────────────────────── */
 @media (max-width: 900px) {
   .summary {

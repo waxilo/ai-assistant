@@ -12,6 +12,7 @@ import type {
   TakeoverStatus,
   TakeoverRules,
   BrokerStatus,
+  CloudSnapshot,
   PoolOp,
   SyncReport,
   DayEntry,
@@ -45,10 +46,33 @@ export const clearLogs = () => invoke<void>("clear_logs");
 export const brokerUpload = () => invoke<PoolOp>("broker_upload");
 /** 绑定别处复制过来的 uuid（成功后立刻整池同步一轮，把本地独有的账号也推上去） */
 export const brokerLink = (uuid: string) => invoke<PoolOp>("broker_link", { uuid });
-/** 解绑：摘掉本地 uuid，删掉本机「与云端一致」的账号（云端那一池保留） */
+/** 解绑：摘掉本地 uuid，本机移除与云端重复的凭证（云端那一池保留） */
 export const brokerUnbind = () => invoke<BrokerStatus>("broker_unbind");
-/** 只读状态（绑没绑 / uuid / 版本 / 上次同步）。无副作用，可随时轮询 */
+/** 只读状态（绑没绑 / uuid / 版本 / 上次同步 / 续签设备）。无副作用，可随时轮询 */
 export const brokerState = () => invoke<BrokerStatus>("broker_state");
+/**
+ * 把本机设为这一池的续签设备（云端写入本机组合 id）。
+ * 池上已有别的设备时后端返回 409 并说明「先去旧设备取消」。
+ */
+export const brokerClaimRenewer = () => invoke<BrokerStatus>("broker_claim_renewer");
+/**
+ * 取消本机的续签设备身份（云端组合 id 置空）。
+ * 10 秒内没有新设备接手，本机会自动把自己写回去 —— 防止换设备时整池没人续签。
+ */
+export const brokerReleaseRenewer = () =>
+  invoke<BrokerStatus>("broker_release_renewer");
+/**
+ * 直接读云端那一池（缓存 60 秒，`force = true` 强制刷新）。
+ * 打不通云端时后端回落到旧缓存，返回值里 `stale = true`、`error` 说明原因。
+ */
+export const brokerCloudSnapshot = (force = false) =>
+  invoke<CloudSnapshot>("broker_cloud_snapshot", { force });
+/** 从云端池删除一条（按 key，不要求本机有副本）；返回更新后的缓存视图 */
+export const brokerDeleteCloudAccount = (key: string) =>
+  invoke<CloudSnapshot | null>("broker_delete_cloud_account", { key });
+/** 从「已删除」恢复一条：重建本机账号，下一轮同步随整池 PUT 复活；返回更新后的缓存视图 */
+export const brokerRestoreAccount = (key: string) =>
+  invoke<CloudSnapshot | null>("broker_restore_account", { key });
 /**
  * 手动跑一轮**双向**整池同步（绕过两分钟节流）：
  * 云端新票 / 新账号 → 本机，本机新票 / 新账号 → 云端。

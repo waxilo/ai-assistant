@@ -17,10 +17,20 @@ import {
   brokerLink,
   brokerUnbind,
   brokerSyncNow,
+  brokerClaimRenewer,
+  brokerReleaseRenewer,
+  brokerDeleteCloudAccount,
   BRIEFING_SEALED_EVENT,
 } from "./api";
-import type { AcctStatus, Account, BrokerStatus, Page, Settings } from "./types";
-import { accountLabel, type ConfirmReq, type Toast } from "./common";
+import type {
+  AcctStatus,
+  Account,
+  BrokerStatus,
+  CloudSnapshot,
+  Page,
+  Settings,
+} from "./types";
+import { accountKey, accountLabel, type ConfirmReq, type Toast } from "./common";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { TitleBar } from "./components/TitleBar";
 import { BrokerBindModal, PoolIssuedModal } from "./components/BrokerModals";
@@ -380,9 +390,15 @@ export default function App() {
 
   const removeOne = useCallback(
     async (a: Account) => {
+      const body =
+        a.origin === "cloud"
+          ? `确认删除本机副本「${accountLabel(a.name, a.phone)}」？云端池不受影响；下一轮同步可能又把它拉回来。`
+          : brokerStatus?.bound
+          ? `确认删除「${accountLabel(a.name, a.phone)}」？绑定期间会随下一轮同步变成云端墓碑，之后可在「云端账号 → 已删除」里恢复。`
+          : `确认删除「${accountLabel(a.name, a.phone)}」？`;
       const ok = await askConfirm({
         title: "删除账号",
-        body: `确认删除「${accountLabel(a.name, a.phone)}」？删除后需要重新导入或登录才能恢复。`,
+        body,
         okText: "删除",
         danger: true,
       });
@@ -392,6 +408,34 @@ export default function App() {
         showToast({ kind: "ok", text: `已删除 ${accountLabel(a.name, a.phone)}` });
       } catch (e) {
         showToast({ kind: "err", text: "删除失败：" + e });
+      }
+    },
+    [askConfirm, brokerStatus?.bound, showToast]
+  );
+
+  /**
+   * 「云端账号」弹窗里的删除：删的是**云端池那一条**（按 key），本机有副本就一起移除。
+   *
+   * 返回值是后端更新后的云端读数（`null` = 用户取消 / 失败 / 还没读到云端）：
+   * 弹窗拿它就地换列表，不必再打一趟云端（服务端要到下一轮同步才记墓碑）。
+   */
+  const removeCloudOne = useCallback(
+    async (key: string, label: string): Promise<CloudSnapshot | null> => {
+      const ok = await askConfirm({
+        title: "从云端池删除",
+        body: `确认从云端池删除「${label}」？下一轮同步会把它变成墓碑，之后可在「已删除」里恢复。`,
+        okText: "删除",
+        danger: true,
+      });
+      if (!ok) return null;
+      try {
+        const snap = await brokerDeleteCloudAccount(key);
+        setAccounts((l) => l.filter((x) => accountKey(x) !== key));
+        showToast({ kind: "ok", text: `已从云端池删除 ${label}` });
+        return snap;
+      } catch (e) {
+        showToast({ kind: "err", text: "删除失败：" + String(e) });
+        return null;
       }
     },
     [askConfirm, showToast]
@@ -460,24 +504,21 @@ export default function App() {
    */
   const runBrokerUnbind = useCallback(async () => {
     const ok = await askConfirm({
-      title: "解除本机绑定？",
-      body: "本机将解除与云端凭证池的绑定，已上传的账号会从本机删除；云端与其他设备不受影响，重新绑定同一 uuid 可拉回。此操作不可恢复。",
+      title: "解除绑定？",
+      body: `解绑后本机回到单机运行：与云端那一池（${
+        brokerStatus?.uuid?.slice(0, 8) ?? ""
+      }…）重复的凭证会从本机移除，本机独有的账号保留；云端那一池保留，其他机器不受影响。`,
       okText: "解除绑定",
       danger: true,
     });
     if (!ok) return;
     setBrokerBusy(true);
     try {
-      const st = await brokerUnbind();
-      setBrokerStatus(st);
+      setBrokerStatus(await brokerUnbind());
       await reloadAccounts();
-      showToast({
-        kind: "ok",
-        text: `已解绑（云端池保留）${
-          st.removed_local ? `，本机删除了 ${st.removed_local} 个账号` : ""
-        }`,
-      });
+      showToast({ kind: "ok", text: "已解绑，本机与云端重复的凭证已移除" });
     } catch (e) {
+      // 拿不到云端那一池时后端会拒绝，并保留本地绑定 —— 照实说，别让用户以为已经解绑了
       showToast({ kind: "err", text: String(e) });
     } finally {
       setBrokerBusy(false);
@@ -508,6 +549,49 @@ export default function App() {
       setBrokerBusy(false);
     }
   }, [reloadAccounts, refreshBroker, showToast]);
+
+  /**
+   * 把本机设为这一池的续签设备。
+   *
+   * 云端一个池只认一个组合 id：成功之后，云端同步账号才由本机续签。
+   * 池上已有别的设备时后端拒绝并说明「先在旧设备取消」，这里照实转达。
+   */
+  const runBrokerClaimRenewer = useCallback(async () => {
+    setBrokerBusy(true);
+    try {
+      setBrokerStatus(await brokerClaimRenewer());
+      showToast({ kind: "ok", text: "本机已设为续签设备" });
+    } catch (e) {
+      showToast({ kind: "err", text: String(e) });
+    } finally {
+      setBrokerBusy(false);
+    }
+  }, [showToast]);
+
+  /**
+   * 取消本机的续签设备身份。10 秒内没有新设备接手，后端会自动写回去
+   * （界面按 `grace_until` 显示倒计时并轮询状态）。
+   */
+  const runBrokerReleaseRenewer = useCallback(async () => {
+    const ok = await askConfirm({
+      title: "取消本机续签？",
+      body: "云端会把这一池的续签设备清空：在你到新设备上点「设为本机续签」之前，云端同步账号不会续签。10 秒内没有新设备接手，本机会自动恢复为续签设备。",
+      okText: "取消续签",
+    });
+    if (!ok) return;
+    setBrokerBusy(true);
+    try {
+      setBrokerStatus(await brokerReleaseRenewer());
+      showToast({
+        kind: "info",
+        text: "已取消本机续签，10 秒内没有新设备接手会自动恢复",
+      });
+    } catch (e) {
+      showToast({ kind: "err", text: String(e) });
+    } finally {
+      setBrokerBusy(false);
+    }
+  }, [askConfirm, showToast]);
 
   /** 页头右侧只放当前页的动作，状态一律交给页面内容表达 */
   const pagebarRight = () => {
@@ -650,6 +734,11 @@ export default function App() {
                 onBrokerLink={() => setBrokerModal({ type: "brokerLink" })}
                 onBrokerUnbind={() => void runBrokerUnbind()}
                 onBrokerSync={() => void runBrokerSync()}
+                onBrokerClaim={() => void runBrokerClaimRenewer()}
+                onBrokerRelease={() => void runBrokerReleaseRenewer()}
+                onRefreshBroker={refreshBroker}
+                onRemoveCloud={removeCloudOne}
+                reload={reloadAccounts}
               />
             )}
             {page === "takeover" && (
