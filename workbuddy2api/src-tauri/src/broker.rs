@@ -1338,7 +1338,11 @@ fn account_usable(account: &Account, now: i64) -> bool {
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     if has_rt {
-        return !crate::refresh::rt_is_expired(account.rt_expires_at, now);
+        return !crate::refresh::rt_is_expired(
+            account.refresh_token.as_deref(),
+            account.rt_expires_at,
+            now,
+        );
     }
     acct_expiry(account).map(|exp| exp > now).unwrap_or(true)
 }
@@ -1349,7 +1353,11 @@ fn item_usable(item: &PoolItem, now: i64) -> bool {
         return false;
     }
     if !item.refresh_token.trim().is_empty() {
-        return !crate::refresh::rt_is_expired(item.rt_expires_at, now);
+        return !crate::refresh::rt_is_expired(
+            Some(item.refresh_token.as_str()),
+            item.rt_expires_at,
+            now,
+        );
     }
     item_expiry(item).map(|exp| exp > now).unwrap_or(true)
 }
@@ -1433,6 +1441,11 @@ fn adopt(account: &mut Account, item: &PoolItem, class: RenewClass, now: i64) ->
         let mut touched = false;
         if account.refresh_token.is_none() && !item.refresh_token.trim().is_empty() {
             account.refresh_token = Some(item.refresh_token.clone());
+            if account.rt_expires_at.is_none() {
+                account.rt_expires_at =
+                    crate::refresh::rt_token_expiry_ms(item.refresh_token.trim())
+                        .or(item.rt_expires_at);
+            }
             touched = true;
         }
         // 「补空字段」也算改动：从「不知道」变成「知道」是信息增加，不是覆盖。
@@ -1465,7 +1478,11 @@ fn adopt(account: &mut Account, item: &PoolItem, class: RenewClass, now: i64) ->
         .expires_at
         .or_else(|| item_expiry(item))
         .or(account.expires_at);
-    account.rt_expires_at = item.rt_expires_at.or(account.rt_expires_at);
+    // RT 换血时过期时间跟着换：以票面 `exp` 为准，没有才用池里那条的字段 ——
+    // 不能把本机旧链的过期时间无条件留在新链上。
+    account.rt_expires_at = crate::refresh::rt_token_expiry_ms(item.refresh_token.trim())
+        .or(item.rt_expires_at)
+        .or(account.rt_expires_at);
     // 新票在手：本机的活性/冷却标记一并清掉 —— 换血本身就是对死锁的解除
     account.invalidated_at = None;
     account.renew_blocked_until = None;

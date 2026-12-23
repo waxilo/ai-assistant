@@ -143,12 +143,39 @@ pub fn refresh_due(expires_at: Option<i64>, token: &str, now_ms: i64) -> bool {
     should_refresh(expiry_ms(expires_at, token), now_ms)
 }
 
-/// 这条链的**续签能力**是否已经过期（`rt_expires_at` 归一到毫秒后与 now 比）。
+/// refresh token 自己声明的到期时间（JWT `exp`，毫秒）；不透明串读不出就是 None。
+///
+/// 与 access token 共用同一段 JWT 解析 —— 两个 token 都是 Keycloak 签的 JWT，
+/// `exp` 都在载荷里。
+pub fn rt_token_expiry_ms(refresh_token: &str) -> Option<i64> {
+    token_expiry_ms(refresh_token)
+}
+
+/// 这条续签链的**有效**到期时间。
+///
+/// RT 是 JWT 时以**票面 `exp`** 为准：那是服务端签发的事实，而本地 `rt_expires_at`
+/// 只是记账 —— 重新登录换了新 RT 却没覆盖它时，旧会话的过期时间会粘在账号上（比票面早，
+/// 曾把一条活链提前判死）。只有读不出票面 `exp`（不透明 RT）才退回字段。
+///
+/// ⚠️ 不能照搬 [`expiry_ms`] 的「取更早」：字段偏早恰恰就是误判的来源。
+pub fn rt_expiry_ms(refresh_token: Option<&str>, rt_expires_at: Option<i64>) -> Option<i64> {
+    refresh_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(token_expiry_ms)
+        .or_else(|| rt_expires_at.map(norm_ms))
+}
+
+/// 这条链的**续签能力**是否已经过期：判据是 [`rt_expiry_ms`]。
 ///
 /// 不知道就返回 `false` —— 没有证据就别放弃这条链。而已经知道它过期了还去打接口，
 /// 只会换回一次明确的拒绝，并把「本机在签」的闸白白占一轮。
-pub fn rt_is_expired(rt_expires_at: Option<i64>, now_ms: i64) -> bool {
-    rt_expires_at.map(|e| norm_ms(e) <= now_ms).unwrap_or(false)
+pub fn rt_is_expired(
+    refresh_token: Option<&str>,
+    rt_expires_at: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    rt_expiry_ms(refresh_token, rt_expires_at).is_some_and(|e| e <= now_ms)
 }
 
 fn biz_ok(v: &Value) -> bool {
@@ -430,12 +457,22 @@ mod tests {
     #[test]
     fn a_known_dead_refresh_token_is_not_even_tried() {
         let now = 1_800_000_000_000;
-        assert!(rt_is_expired(Some(now - 1), now));
-        assert!(rt_is_expired(Some(now), now), "刚好到点算过期");
-        assert!(!rt_is_expired(Some(now + 1), now));
+        assert!(rt_is_expired(None, Some(now - 1), now));
+        assert!(rt_is_expired(None, Some(now), now), "刚好到点算过期");
+        assert!(!rt_is_expired(None, Some(now + 1), now));
         // 秒级写法也要认（老数据混发两种单位）
-        assert!(rt_is_expired(Some((now - 1) / 1000), now));
-        assert!(!rt_is_expired(None, now), "不知道就别放弃这条链");
+        assert!(rt_is_expired(None, Some((now - 1) / 1000), now));
+        assert!(!rt_is_expired(None, None, now), "不知道就别放弃这条链");
+
+        // 票面 exp 是权威：旧字段说已死，票说还活着 → 仍然活（打破「活链被旧字段判死」）
+        let live = jwt_with_exp((now + 86_400_000) / 1000);
+        assert!(!rt_is_expired(Some(&live), Some(now - 1), now));
+        // 反过来：票面已死，字段再新也没用
+        let dead = jwt_with_exp((now - 1_000) / 1000);
+        assert!(rt_is_expired(Some(&dead), Some(now + 86_400_000), now));
+        // 不透明 RT 读不出票面 → 退回字段
+        assert!(rt_is_expired(Some("opaque-rt"), Some(now - 1), now));
+        assert!(!rt_is_expired(Some("opaque-rt"), Some(now + 1), now));
     }
 
     /// 真实接口冒烟：用本机登录文件里的 refresh token 换一次新凭证。

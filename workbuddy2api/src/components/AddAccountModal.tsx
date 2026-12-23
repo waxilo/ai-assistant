@@ -149,9 +149,10 @@ export function AddAccountModal({
     host: d.host,
     name: d.nickname || d.phone,
     phone: d.phone,
-    // 不带这两个字段的话，导入的账号永远无法自动续签
+    // 不带这几个字段的话，导入的账号永远无法自动续签 / 续签有效期会粘着旧值
     refresh_token: d.refresh_token,
     expires_at: d.expires_at,
+    rt_expires_at: d.rt_expires_at,
   });
 
   // ── 浏览器登录 ────────────────────────────────────────────
@@ -392,6 +393,7 @@ export function AddAccountModal({
                       phone: result.phone,
                       refresh_token: result.refresh_token,
                       expires_at: result.expires_at,
+                      rt_expires_at: result.rt_expires_at,
                     },
                   ],
                   "该账号已在列表中",

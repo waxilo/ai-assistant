@@ -135,11 +135,16 @@ pub(crate) async fn refresh_account_in_place(
     // 死链退避**随账号落盘**（调用方保存）：不落盘的话应用一重启就失忆，
     // 死链每轮都去打一个必然被拒的接口。
     let now = chrono::Utc::now().timestamp_millis();
-    if refresh::rt_is_expired(account.rt_expires_at, now) {
+    if refresh::rt_is_expired(account.refresh_token.as_deref(), account.rt_expires_at, now) {
         account.renew_blocked_until = Some(now + refresh::DEAD_RENEW_BLOCK_MS);
+        let expired_at = refresh::rt_expiry_ms(
+            account.refresh_token.as_deref(),
+            account.rt_expires_at,
+        )
+        .unwrap_or(0);
         return Err(refresh::RefreshError::dead(format!(
             "refresh token 已于 {} 过期，这个账号需要重新登录",
-            fmt_expiry(refresh::norm_ms(account.rt_expires_at.unwrap_or(0)))
+            fmt_expiry(expired_at)
         )));
     }
     let host = account_host(account);
@@ -159,7 +164,14 @@ pub(crate) async fn refresh_account_in_place(
         account.refresh_token = Some(next_rt);
     }
     account.expires_at = r.expires_at.or(account.expires_at);
-    account.rt_expires_at = r.rt_expires_at.or(account.rt_expires_at);
+    // 响应没给 RT 有效期时，从新 RT 票面自带的 `exp` 补上 —— 旧链的过期时间不能
+    // 留在新链上（比票面早的旧值会把活链提前判死）。
+    account.rt_expires_at = r.rt_expires_at.or_else(|| {
+        account
+            .refresh_token
+            .as_deref()
+            .and_then(refresh::rt_token_expiry_ms)
+    });
     // 新票在手：活性/冷却标记自然失效（这张票刚被官方亲自签发，必然活着）
     account.invalidated_at = None;
     account.renew_blocked_until = None;
@@ -406,15 +418,17 @@ pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) 
                 if !keep_existing {
                     a.token = token;
                     if let Some(rt) = it.refresh_token.filter(|s| !s.trim().is_empty()) {
+                        // 新 RT 的票面 `exp` 才是权威；新票没带有效期时也**不能**留着
+                        // 旧链的过期时间（旧值比票面早，会把这条活链提前判死）。
+                        a.rt_expires_at =
+                            refresh::rt_token_expiry_ms(&rt).or(it.rt_expires_at);
                         a.refresh_token = Some(rt);
+                    } else if it.rt_expires_at.is_some() {
+                        // 没换 RT 只补有效期（新来源给了才覆盖，没给就保留本地那份）。
+                        a.rt_expires_at = it.rt_expires_at;
                     }
                     if it.expires_at.is_some() {
                         a.expires_at = it.expires_at;
-                    }
-                    // 两个 token 的过期时间各自独立覆盖：新来源没给就保留本地那份，
-                    // 别把「不知道」写成「没有」（那会让界面直接判成已失效）。
-                    if it.rt_expires_at.is_some() {
-                        a.rt_expires_at = it.rt_expires_at;
                     }
                 }
                 if phone.is_some() {
@@ -452,14 +466,19 @@ pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) 
                     .unwrap_or_else(|| {
                         format!("账号-{}", &token.chars().take(6).collect::<String>())
                     });
+                let refresh_token = it.refresh_token.filter(|s| !s.trim().is_empty());
+                let rt_expires_at = refresh_token
+                    .as_deref()
+                    .and_then(refresh::rt_token_expiry_ms)
+                    .or(it.rt_expires_at);
                 let mut fresh = Account {
                     id: uuid::Uuid::new_v4().to_string(),
                     name,
                     phone,
                     token,
-                    refresh_token: it.refresh_token.filter(|s| !s.trim().is_empty()),
+                    refresh_token,
                     expires_at: it.expires_at,
-                    rt_expires_at: it.rt_expires_at,
+                    rt_expires_at,
                     base_url: host.filter(|s| !s.trim().is_empty()),
                     created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     last: None,
@@ -557,19 +576,41 @@ mod import_tests {
         assert_eq!(accs[0].token, fresh, "旧快照不许把活票覆盖掉");
     }
 
+    fn jwt_with_exp_seconds(exp: i64) -> String {
+        use base64::Engine;
+        let payload = format!(r#"{{"exp":{exp}}}"#);
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        format!("h.{enc}.s")
+    }
+
     #[test]
-    fn import_keeps_local_expiries_when_the_source_does_not_know_them() {
-        // 新来源只说了一半的事实（给了 token、没给有效期）。那不该把本地已知的有效期
-        // 抹成 None —— 界面会立刻把账号显示成「已失效」，而凭证其实是好的。
+    fn import_keeps_local_expiries_only_for_the_same_refresh_token() {
+        // 新来源只说了一半的事实（给了 access token、没带新 RT）：本地那条链没换，
+        // 已知的有效期不该被抹成 None —— 界面会立刻把账号显示成「已失效」。
         let mut accs = vec![acct("a", Some("111"), "t1")];
         accs[0].expires_at = Some(999);
         accs[0].rt_expires_at = Some(888);
         let mut partial = item("t2", Some("111"));
         partial.expires_at = None;
         partial.rt_expires_at = None;
+        partial.refresh_token = None;
         merge_import(&mut accs, vec![partial]);
         assert_eq!(accs[0].expires_at, Some(999));
         assert_eq!(accs[0].rt_expires_at, Some(888));
+
+        // 换了新 RT 就不一样：旧链的过期时间绝不能粘在新链上（比票面早会把活链判死）
+        let mut partial = item("t3", Some("111"));
+        partial.rt_expires_at = None;
+        partial.refresh_token = Some("rt-opaque-new".into());
+        merge_import(&mut accs, vec![partial]);
+        assert_eq!(accs[0].rt_expires_at, None, "新 RT 没带有效期时不许沿用旧值");
+
+        // 新 RT 是 JWT：直接按票面 exp 落库，不看旧字段、也不信调用方给的陈旧值
+        let mut partial = item("t4", Some("111"));
+        partial.rt_expires_at = Some(1);
+        partial.refresh_token = Some(jwt_with_exp_seconds(2_000_000_000));
+        merge_import(&mut accs, vec![partial]);
+        assert_eq!(accs[0].rt_expires_at, Some(2_000_000_000_000));
     }
 
     #[test]
