@@ -742,10 +742,11 @@ async fn choose_account(
              ⇒ 本轮已按**全部账号**处理（fail-open，避免请求 503）。请到智能接管页重新勾选",
         );
     }
-    // 限流重试时已试败的账号严格剔除：再试一次只会再吃一个 429
+    // 限流重试时已试败的账号严格剔除：再试一次只会再吃一个 429；
+    // 已被官方 401 判死的账号也不再参与选号（直到续签 / 同步换到新票把标记清掉）。
     let candidates: Vec<_> = candidates
         .into_iter()
-        .filter(|a| !ban.iter().any(|b| b == &a.id))
+        .filter(|a| a.invalidated_at.is_none() && !ban.iter().any(|b| b == &a.id))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -2297,6 +2298,23 @@ pub(crate) fn handle_transparent(
                 return;
             }
             Ok(resp) => {
+                // 池化账号的 token 直接被上游回 401：判死这张票（本机标死 + 上报云端），
+                // 其它绑池机器下一轮同步就不会再拿它打 401。
+                // ⚠️ 上面「换身份被 401/403」的分支不算 —— 那是该域不认换身份（原凭据能过），
+                // 不代表这张票本身已失效，不能误杀。
+                if resp.status().as_u16() == 401 {
+                    if let Some(a) = account.as_ref() {
+                        crate::broker::note_token_rejected(dir, &a.token);
+                        journal::append(
+                            dir,
+                            "proxy_auth_rejected",
+                            &format!(
+                                "上游返回 401（{bare}）：账号「{}」的凭证已判死（后续不再选它）",
+                                account_label(a)
+                            ),
+                        );
+                    }
+                }
                 stream_response_passthrough(stream, resp, &cors, dir, &bare);
                 return;
             }

@@ -778,6 +778,23 @@ function AccountsPage({
                             >
                               云端
                             </span>
+                          ) : a.origin === "local" ? (
+                            <>
+                              <span
+                                className="badge badge-ok"
+                                title="本机登录：自动续签，无需设备授权"
+                              >
+                                本地登录
+                              </span>
+                              {a.on_cloud && (
+                                <span
+                                  className="badge badge-idle"
+                                  title="已上传云端池：其他机器可同步使用"
+                                >
+                                  云端
+                                </span>
+                              )}
+                            </>
                           ) : undefined
                         }
                       />

@@ -459,12 +459,22 @@ pub struct AccountView {
     #[serde(flatten)]
     pub account: Account,
     pub origin: &'static str,
+    /// 云端池里现在也有这个账号吗（按 key 比对最近一次成功同步的云端活跃条目）。
+    ///
+    /// 与 `origin` 正交：本地登录后上传云端的账号仍是 `origin = "local"`（它始终由
+    /// 本机无条件续签），但这里为 `true` —— 界面据此同时显示「本地登录」与「云端」。
+    pub on_cloud: bool,
 }
 
 impl AccountView {
     pub fn of(account: Account) -> Self {
         let origin = crate::broker::origin_of(&account);
-        AccountView { account, origin }
+        let on_cloud = crate::broker::on_cloud(&account);
+        AccountView {
+            account,
+            origin,
+            on_cloud,
+        }
     }
 }
 

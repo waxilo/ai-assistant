@@ -514,6 +514,8 @@ pub async fn fetch_resource_view_with(client: &reqwest::Client, account: &Accoun
 /// 网络/限流失败（`Other`）既不记也不清，「不知道」不下结论。
 pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
     if view.auth_rejected {
+        // 官方亲自 401：这张票在哪个绑池机器上都不能再用了 —— 异步上报云端判死
+        crate::broker::report_invalid_token_bg(&account.token);
         if account.invalidated_at.is_none() {
             account.invalidated_at = Some(chrono::Utc::now().timestamp_millis());
             return true;

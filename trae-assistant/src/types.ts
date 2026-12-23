@@ -18,6 +18,12 @@ export interface Account {
    * `local` = 本机登录的账号，`cloud` = 从云端凭证池同步来的账号。
    */
   origin?: "local" | "cloud";
+  /**
+   * 云端池里现在也有这个账号吗（后端按 key 比对最近一次成功同步的云端活跃条目）。
+   * 与 origin 正交：本地登录后上传云端的账号仍是 `origin = "local"`，这里为 true，
+   * 界面同时显示「本地登录」+「云端」两个标签。
+   */
+  on_cloud?: boolean;
 }
 
 /**
