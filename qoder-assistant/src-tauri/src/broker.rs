@@ -351,6 +351,9 @@ pub struct PoolItem {
     pub expires_at: Option<i64>,
     pub rt_expires_at: Option<i64>,
     pub updated_at: Option<i64>,
+    /// 这张云端 token 被任一客户端用出 HTTP 401 的时刻（毫秒）。非空 = 不可用：
+    /// 本机不再采纳它；同一张票的提交不能洗白标记，token 不同的新凭证可以覆盖。
+    pub invalidated_at: Option<i64>,
 }
 
 /// 跨机认人的锚点：**`cn:` 前缀 +（手机号 → 昵称 → 本地 id）**。
@@ -398,6 +401,7 @@ pub fn to_item(account: &Account) -> PoolItem {
         expires_at: account.expires_at,
         rt_expires_at: account.rt_expires_at,
         updated_at: Some(chrono::Utc::now().timestamp_millis()),
+        invalidated_at: account.invalidated_at,
     }
 }
 
@@ -426,7 +430,7 @@ pub fn account_from_item(item: &PoolItem) -> Account {
         last: None,
         checked_today: None,
         cosy_uid: None,
-        invalidated_at: None,
+        invalidated_at: item.invalidated_at,
         renew_blocked_until: None,
     }
 }
@@ -455,6 +459,34 @@ fn local_is_newer(account: &Account, item: &PoolItem) -> bool {
     }
 }
 
+/// 本机这一条现在还能用吗？不可用 = 判死、续签链已过期，或没有续签链又已过期。
+/// 「不知道」不算不可用（到期读不出来时宁可当它有效）。
+fn account_usable(account: &Account, now: i64) -> bool {
+    if account.token.trim().is_empty() || account.invalidated_at.is_some() {
+        return false;
+    }
+    let has_rt = account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_rt {
+        return !crate::refresh::rt_is_expired(account.rt_expires_at, now);
+    }
+    account.expires_at.map(|e| e > now).unwrap_or(true)
+}
+
+/// 池里那一条现在还能用吗？判据与 [`account_usable`] 对称（含 `invalidated_at` 判死标记）。
+fn item_usable(item: &PoolItem, now: i64) -> bool {
+    if item.access_token.trim().is_empty() || item.invalidated_at.is_some() {
+        return false;
+    }
+    if !item.refresh_token.trim().is_empty() {
+        return !crate::refresh::rt_is_expired(item.rt_expires_at, now);
+    }
+    item.expires_at.map(|e| e > now).unwrap_or(true)
+}
+
 /// 这张本地票**允许回写**云端吗（sync ④ 的守卫）。
 ///
 /// 已被官方接口判死（`invalidated_at` 有值）的票绝不进池：`expires_at` 比较分不清
@@ -462,6 +494,25 @@ fn local_is_newer(account: &Account, item: &PoolItem) -> bool {
 /// 污染所有绑池机器（2026-10-08 事故里最危险的一半）。
 fn write_back_allowed(account: &Account) -> bool {
     account.invalidated_at.is_none()
+}
+
+/// 本地 → 云端：本机这份该不该覆盖池里那条（sync ④ 的判据）？
+///
+/// - 本机不可用（判死 / 续签链过期等）⇒ 绝不回写（死票会把所有绑池机器一起污染）；
+/// - 云端那条已被 401 判死：**只有不同 token 的可用本地票能覆盖它**（同一张票不能洗白）；
+/// - 云端那条不可用（判死 / 续签链过期 / 无链又过期）而本地可用 ⇒ 直接覆盖（救场不设新旧闸）；
+/// - 两边都可用 ⇒ 沿用 [`local_is_newer`]（只有严格更新才回写，防旧副本把新票盖回去）。
+fn should_upload_pool_copy(account: &Account, item: &PoolItem, now: i64) -> bool {
+    if !write_back_allowed(account) || !account_usable(account, now) {
+        return false;
+    }
+    if item.invalidated_at.is_some() {
+        return !same_pool_token(account, item);
+    }
+    if !item_usable(item, now) {
+        return true;
+    }
+    local_is_newer(account, item)
 }
 
 /// 把池里那一条采纳到本地账号上。返回是否真的改动了。
@@ -480,6 +531,11 @@ fn write_back_allowed(account: &Account) -> bool {
 /// 不满足「更新」时仍会补本地缺的字段（老账号没有 refresh token、没有手机号），
 /// 因为那是从「不知道」变成「知道」，不存在覆盖新值的风险。
 pub fn adopt(account: &mut Account, item: &PoolItem) -> bool {
+    // 云端这条已被 401 判死：不采纳、不补字段（同 token 的提交不能把它洗白；
+    // 不同 token 的活票靠回写方向覆盖它）。本机同票账号的标死由 [`merge_into`] 同步。
+    if item.invalidated_at.is_some() {
+        return false;
+    }
     let has_token = !item.access_token.trim().is_empty() || !item.refresh_token.trim().is_empty();
     if !has_token {
         // 空 / 纯空白 token 一律忽略：采纳它等于把账号弄成登录不上
@@ -555,6 +611,19 @@ fn same_credential(item: &PoolItem, account: &Account) -> bool {
         || (!it_rt.is_empty() && account.refresh_token.as_deref().map(str::trim) == Some(it_rt))
 }
 
+/// 本机账号与池里那条是不是**同一张票**（access_token 优先，空时退回 refresh_token）。
+///
+/// 用于「已判死的云端 token 不能被同一张票洗白」与「不同 token 可以覆盖它」的判据；
+/// 不能拿「同一个账号」当判据：同一账号换过票后 token 本身就变了。
+fn same_pool_token(account: &Account, item: &PoolItem) -> bool {
+    let at = item.access_token.trim();
+    if !at.is_empty() {
+        return at == account.token.trim();
+    }
+    let rt = item.refresh_token.trim();
+    !rt.is_empty() && account.refresh_token.as_deref().map(str::trim) == Some(rt)
+}
+
 /// 本机这个账号「认领」这一条池条目吗？—— 合并与并集**共用同一条判据**。
 ///
 /// 两级：① 同人（key 相等，续签后 token 变了也认得出）；② 同一份凭证
@@ -573,6 +642,17 @@ pub fn merge_into(accounts: &mut Vec<Account>, items: &[PoolItem]) -> usize {
     let mut changed = 0;
     for item in items {
         if item.key.trim().is_empty() || !key_is_cn(&item.key) {
+            continue;
+        }
+        // 云端已判死：同 token 的本机账号一并标死（别继续拿死票打 401）；
+        // 不同 token 的活票不标，留给回写方向覆盖云端那条；也不为死条目建新账号。
+        if item.invalidated_at.is_some() {
+            if let Some(a) = accounts.iter_mut().find(|a| claims(a, item)) {
+                if same_pool_token(a, item) && a.invalidated_at.is_none() {
+                    a.invalidated_at = item.invalidated_at;
+                    changed += 1;
+                }
+            }
             continue;
         }
         let hit = accounts
@@ -612,11 +692,23 @@ pub fn union_pool(cloud: &[PoolItem], local: &[Account]) -> Vec<PoolItem> {
         .collect();
     for acct in local {
         let key = item_key_of(acct);
-        // 本机两个账号算出同一个 key（同人）时只提交一条，免得池里出现重复
-        if key.trim().is_empty() || pool.iter().any(|i| i.key.trim() == key) {
+        if key.trim().is_empty() {
             continue;
         }
-        pool.push(to_item(acct));
+        // 同 key / 同一份凭证已经在池里：保留闸带回来的那一份，只把本机的判死标记带上去
+        // （热路径上报失败时的兜底）；本机两个账号算出同一个 key 时也只提交一条。
+        if let Some(slot) = pool.iter_mut().find(|i| claims(acct, i)) {
+            if same_pool_token(acct, slot) && slot.invalidated_at.is_none() {
+                if let Some(dead_at) = acct.invalidated_at {
+                    slot.invalidated_at = Some(dead_at);
+                }
+            }
+            continue;
+        }
+        // 死票不进池：本机不可用的账号不新增云端条目（同一张死票只能标记已有条目）。
+        if write_back_allowed(acct) && !acct.token.trim().is_empty() {
+            pool.push(to_item(acct));
+        }
     }
     pool
 }
@@ -743,6 +835,78 @@ async fn request(
     }
     serde_json::from_str::<serde_json::Value>(&text)
         .map_err(|_| (FailKind::Denied, "凭证管家返回的不是 JSON".to_string()))
+}
+
+/// 任一客户端拿云端 token 打官方接口收到 HTTP 401 后，向管家上报这张票判死。
+///
+/// 尽力而为：未绑定 / 打不通都只落一条日志，**不影响调用方**（调用方已经看到 401）。
+/// 按 `access_token` 精确匹配 —— 池里这张票的 key 可能因手机号补齐 / 改号漂移，
+/// 不能拿 key 当锚点；云端已换成新票时服务端匹配 0 条、不动任何东西。
+pub async fn report_invalid_token(token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let Some(uuid) = uuid() else {
+        return;
+    };
+    if let Err((_, msg)) = request(
+        reqwest::Method::POST,
+        &format!("/v1/pool/{uuid}/invalidate"),
+        Some(serde_json::json!({ "access_token": token })),
+    )
+    .await
+    {
+        if let Some(dir) = data_dir() {
+            crate::scheduler::log_event(
+                &dir,
+                &format!("上报云端 token 判死失败（本机已标死，下轮整池同步会把标记带上去）：{msg}"),
+            );
+        }
+    }
+}
+
+/// 异步上报判死（未绑定直接跳过，连任务都不起）。给同步上下文 / 热路径调用。
+pub(crate) fn report_invalid_token_bg(token: &str) {
+    let token = token.trim().to_string();
+    if token.is_empty() || uuid().is_none() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        report_invalid_token(&token).await;
+    });
+}
+
+/// 官方接口用这张 token 收到 HTTP 401：
+/// ① 本机所有持有这张票的账号立刻记 `invalidated_at` 并落盘（下次选号 / 续签不再用它）；
+/// ② 异步上报云端（其它绑池机器下一轮同步就能看到判死标记）。
+///
+/// 反代等**没有在改本地账号列表**的 401 路径走这里；
+/// 已经在改账号（如 `checkin::apply_liveness`）的路径只调 [`report_invalid_token_bg`]，
+/// 避免在别人的读写窗口里再 load/save 一次账号文件。
+pub fn note_token_rejected(dir: &Path, token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let mut accounts = crate::accounts::load_accounts(dir);
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut changed = false;
+    for a in accounts.iter_mut() {
+        if a.token.trim() == token && a.invalidated_at.is_none() {
+            a.invalidated_at = Some(now);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = crate::accounts::save_accounts(dir, &accounts) {
+            crate::scheduler::log_event(
+                dir,
+                &format!("token 判死落盘失败（本轮仍会按 401 标记，下轮同步会重判）：{e}"),
+            );
+        }
+    }
+    report_invalid_token_bg(token);
 }
 
 #[derive(Deserialize, Debug)]
@@ -1194,10 +1358,11 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         });
     }
 
-    // ④ 本地 → 云端方向：把**本机比池里更新**的票回写进池。上面只回写「本轮续出来的」，
+    // ④ 本地 → 云端方向：把本机这份回写进池。上面只回写「本轮续出来的」，
     //    这一步兜住「早就换过新票、但从没被传上去」的 —— 最典型：绑池期间在本机重新登录了一次
     //    （accounts.json 里已是新票，云端还停在旧票，别的机器每轮拿到的都是过期票）。
-    //    判据与云端 → 本地方向对称（[`local_is_newer`]），只有严格更新才回写。
+    //    判据见 [`should_upload_pool_copy`]：云端不可用而本机可用就直接覆盖（救场不设新旧闸）；
+    //    两边都可用时仍只认严格更新，防旧副本把新票盖回去。
     let mut uploaded = 0usize;
     for acct in accounts.iter() {
         // **已被上游判死的票绝不回写**（见 [`write_back_allowed`]）
@@ -1208,7 +1373,7 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         let newer = pool
             .iter()
             .find(|i| i.key.trim() == key)
-            .is_some_and(|item| local_is_newer(acct, item));
+            .is_some_and(|item| should_upload_pool_copy(acct, item, now));
         if newer {
             if let Some(slot) = pool
                 .iter_mut()
@@ -1301,6 +1466,7 @@ mod tests {
             expires_at: expires,
             rt_expires_at: expires.map(|e| e + 1),
             updated_at: Some(1),
+            invalidated_at: None,
         }
     }
 
@@ -1358,6 +1524,7 @@ mod tests {
             expires_at: Some(1_000),
             rt_expires_at: Some(1_001),
             updated_at: Some(1),
+            invalidated_at: None,
         }
     }
 
@@ -1455,6 +1622,95 @@ mod tests {
         assert!(!write_back_allowed(&a), "判死的票不许参与本地→云端回写");
         a.invalidated_at = None;
         assert!(write_back_allowed(&a));
+    }
+
+    /// 云端 token 被判死（任一客户端 401 上报）：同 token 的本机账号一并标死。
+    #[test]
+    fn a_cloud_invalidated_token_marks_the_same_local_token_dead() {
+        let mut accs = vec![acct("n", Some("138"), "same-token")];
+        let mut dead = item("cn:138", "same-token", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert_eq!(merge_into(&mut accs, &[dead]), 1);
+        assert_eq!(accs[0].token, "same-token");
+        assert_eq!(accs[0].invalidated_at, Some(5_000));
+    }
+
+    /// 死条目不为它新建账号。
+    #[test]
+    fn a_dead_pool_item_never_becomes_a_new_account() {
+        let mut accs: Vec<Account> = Vec::new();
+        let mut dead = item("cn:138", "dead-cloud", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert_eq!(merge_into(&mut accs, &[dead]), 0);
+        assert!(accs.is_empty());
+    }
+
+    /// 云端那条已判死、本机持另一张活票：不标死，且回写方向可覆盖它。
+    #[test]
+    fn a_different_local_token_can_overwrite_a_dead_cloud_row() {
+        let mut accs = vec![acct("n", Some("138"), "fresh-local")];
+        let mut dead = item("cn:138", "dead-cloud", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert_eq!(merge_into(&mut accs, &[dead.clone()]), 0);
+        assert_eq!(accs[0].invalidated_at, None);
+        assert!(
+            should_upload_pool_copy(&accs[0], &dead, 0),
+            "不同 token 可以覆盖已判死的云端条目"
+        );
+        // 同一张死票不能洗白标记
+        let same = acct("n", Some("138"), "dead-cloud");
+        assert!(!should_upload_pool_copy(&same, &dead, 0));
+        // 回写永远不许用死凭证
+        let mut local_dead = acct("n", Some("138"), "fresh-local");
+        local_dead.invalidated_at = Some(1);
+        let alive = item("cn:138", "dead-cloud", Some(2_000));
+        assert!(!should_upload_pool_copy(&local_dead, &alive, 0));
+    }
+
+    /// 本地可用、云端不可用（续签链过期）⇒ 直接覆盖云端条目（救场不设新旧闸）。
+    #[test]
+    fn a_usable_local_token_overwrites_an_expired_cloud_row() {
+        let a = acct("n", Some("138"), "live-local");
+        let mut cloud = item("cn:138", "expired-cloud", Some(2_000));
+        cloud.rt_expires_at = Some(1);
+        let now = 1_000_000_000;
+        assert!(!item_usable(&cloud, now), "云端那条已不可用");
+        assert!(account_usable(&a, now), "本地这份可用");
+        assert!(
+            should_upload_pool_copy(&a, &cloud, now),
+            "本地可用就覆盖不可用的云端条目"
+        );
+    }
+
+    /// adopt 拒绝云端死条目（不覆盖、不补字段）。
+    #[test]
+    fn a_dead_pool_item_is_never_adopted() {
+        let mut a = acct("n", Some("138"), "local");
+        a.expires_at = Some(1_000);
+        let mut dead = item("cn:138", "pool-dead", Some(9_000));
+        dead.invalidated_at = Some(5_000);
+        assert!(!adopt(&mut a, &dead));
+        assert_eq!(a.token, "local");
+    }
+
+    /// 热路径上报失败兜底：本机已标死的同票账号，下次整池提交把标记带进池里。
+    #[test]
+    fn union_lifts_a_dead_local_token_mark_onto_the_same_cloud_row() {
+        let mut a = acct("n", Some("138"), "same-token");
+        a.invalidated_at = Some(5_000);
+        let cloud = item("cn:138", "same-token", Some(2_000));
+        let pool = union_pool(&[cloud], &[a]);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].invalidated_at, Some(5_000));
+    }
+
+    /// 死票不进池：本机独有且已判死的账号不会新增云端条目。
+    #[test]
+    fn a_dead_local_only_account_is_not_added_to_the_pool() {
+        let mut a = acct("n", Some("138"), "dead-only");
+        a.invalidated_at = Some(5_000);
+        let pool = union_pool(&[], &[a]);
+        assert!(pool.is_empty());
     }
 
     #[test]

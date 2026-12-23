@@ -1296,6 +1296,9 @@ fn handle_conn(mut stream: impl Read + Write, app: tauri::AppHandle) {
         }
 
         // 透传
+        // 本轮凭据是否被我们换过（重签 COSY / 换成裸 token）：async 块内赋值，
+        // 返回后给「上游 401 = 扣费账号的票被判死」的判定用。
+        let mut credentials_replaced = false;
         let upstream = tauri::async_runtime::block_on(async {
             let mut r = CLIENT.request(
                 reqwest::Method::from_bytes(req.method.as_bytes())
@@ -1357,7 +1360,7 @@ fn handle_conn(mut stream: impl Read + Write, app: tauri::AppHandle) {
 
             // 凭据是否**被我们换过**（重签 / 换成裸 token 都算）。决定下面拷贝循环里
             // `Cosy-*` 的处置 —— 换过要挡掉旧的那套，没换（原样透传）一个都不许挡。
-            let (auth_action, credentials_replaced) = match cosy_rebuilt {
+            let (auth_action, replaced) = match cosy_rebuilt {
                 Some(reb) => {
                     // 四个头必须**同时**替换：只换 Authorization，上游仍会拿旧的
                     // Cosy-Key/Cosy-Date 去校验，等于没换。
@@ -1383,6 +1386,7 @@ fn handle_conn(mut stream: impl Read + Write, app: tauri::AppHandle) {
                     }
                 },
             };
+            credentials_replaced = replaced;
             // 诊断留痕：只在「目录/策略」与「推理」这两类**接管真正关心**的请求上写一行。
             // 它把「客户端发了什么」与「我们怎么处理」钉在同一个时间点上 —— 上一轮在
             // 「客户端到底带没带签名」上只能靠反推，代价是一整轮排障。
@@ -1416,7 +1420,7 @@ fn handle_conn(mut stream: impl Read + Write, app: tauri::AppHandle) {
                 // 2026-09-29 实测事故就是这里曾无条件滤掉它们、而 Keep 路径只补回了
                 // Authorization，上游拿到「一半 COSY」直接回 101（客户端弹
                 // 「请求验证失败」）。
-                if forwarded_header(k, credentials_replaced) {
+                if forwarded_header(k, replaced) {
                     r = r.header(k.as_str(), v.as_str());
                 }
             }
@@ -1627,6 +1631,19 @@ fn handle_conn(mut stream: impl Read + Write, app: tauri::AppHandle) {
                     }
                 }
 
+                // 凭据被我们换成了扣费账号、上游仍回 401：这张票已被吊销 —— 本机标死并上报云端。
+                // 原样透传（`credentials_replaced == false`）的 401 是客户端自己的凭据问题，不归账号池。
+                if credentials_replaced && resp.status().as_u16() == 401 {
+                    crate::broker::note_token_rejected(&dir, &account.token);
+                    stealth::journal_append(
+                        &dir,
+                        "proxy_auth_rejected",
+                        &format!(
+                            "上游返回 401：账号「{}」的凭证已判死（后续不再选它）",
+                            account.name
+                        ),
+                    );
+                }
                 stream_response(&mut stream, &prefix, resp, &dir, &account, &host, &path);
                 return;
             }
@@ -2408,10 +2425,11 @@ async fn choose_account(
     // 这里**不给账号配积分读数**：路由排序直接用台账本身（见下方 `store.fact_of`），
     // 在这儿再配一份投影就是第二个会漂移的口径 —— 而漂移正是这次要消掉的东西。
     let candidates = billing_candidates(&all, &settings.billing_account_ids);
-    // 限流重试时已试败的账号严格剔除：再试一次只会再吃一个 429
+    // 限流重试时已试败的账号严格剔除：再试一次只会再吃一个 429；
+    // 已被官方 401 判死的账号也不再参与选号（直到续签 / 同步换到新票把标记清掉）。
     let accounts: Vec<_> = candidates
         .into_iter()
-        .filter(|a| !ban.iter().any(|b| b == &a.id))
+        .filter(|a| a.invalidated_at.is_none() && !ban.iter().any(|b| b == &a.id))
         .collect();
     if accounts.is_empty() {
         return None;
@@ -2436,12 +2454,18 @@ async fn choose_account(
     let snaps: Vec<Option<ledger::CreditFact>> =
         accounts.iter().map(|a| store.fact_of(&a.id)).collect();
     let mut readings: Vec<ledger::Reading> = Vec::new();
+    // 顺手拉积分时被官方 401 拒绝的 token：等账号落盘之后再标死/上报，
+    // 避免与下面「选中账号续签成功 → 重新保存」互相覆盖。
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for (i, acct) in accounts.iter().enumerate() {
         // 快照还新鲜就不打这一趟接口（`None` = 从没读到过，同样要拉）
         if !snapshot_stale(snaps[i].as_ref().map(|f| f.at.as_str())) {
             continue;
         }
         let view = fetch_resource_view(&acct.token).await;
+        if view.auth_rejected {
+            rejected_tokens.push(acct.token.clone());
+        }
         readings.push(ledger::Reading {
             id: acct.id.clone(),
             packages: view.packages,
@@ -2553,6 +2577,9 @@ async fn choose_account(
                 ),
             );
         }
+    }
+    for token in &rejected_tokens {
+        crate::broker::note_token_rejected(dir, token);
     }
     Some(account)
 }
