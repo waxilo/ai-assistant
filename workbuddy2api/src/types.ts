@@ -48,6 +48,12 @@ export interface Account {
    * 永不续签、永不上云（仅 2api 会出现）。
    */
   origin: "local" | "cloud" | "imported";
+  /**
+   * 云端池里现在也有这个账号吗（后端按 key 比对最近一次成功同步的云端活跃条目）。
+   * 与 origin 正交：本地登录后上传云端的账号仍是 `origin = "local"`，这里为 true，
+   * 界面同时显示「本地登录」+「云端」两个标签。
+   */
+  on_cloud?: boolean;
 }
 
 export interface Settings {

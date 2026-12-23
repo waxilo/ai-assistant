@@ -118,6 +118,11 @@ pub struct AccountView {
     /// 它**不落盘**（`accounts.json` 结构不动），由 `broker.json` 的来源标记与
     /// `shared_token` 现算。所以它只用于展示与续签判断，不是账号自身的持久属性。
     pub origin: &'static str,
+    /// 云端池里现在也有这个账号吗（按 key 比对最近一次成功同步的云端活跃条目）。
+    ///
+    /// 与 `origin` 正交：本地登录后上传云端的账号仍是 `origin = "local"`（它始终由
+    /// 本机无条件续签），但这里为 `true` —— 界面据此同时显示「本地登录」与「云端」。
+    pub on_cloud: bool,
 }
 
 impl AccountView {
@@ -125,10 +130,12 @@ impl AccountView {
     pub fn of(account: Account, dir: &Path) -> Self {
         let credits = ledger::store(dir).fact_of(&account.id);
         let origin = crate::broker::origin_of(&account);
+        let on_cloud = crate::broker::on_cloud(&account);
         AccountView {
             account,
             credits,
             origin,
+            on_cloud,
         }
     }
 }
@@ -517,6 +524,7 @@ mod tests {
                 packages: vec![],
             }),
             origin: "local",
+            on_cloud: false,
         }
     }
 

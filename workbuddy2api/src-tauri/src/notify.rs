@@ -224,6 +224,7 @@ mod tests {
             },
             credits: None,
             origin: "local",
+            on_cloud: false,
         }
     }
 

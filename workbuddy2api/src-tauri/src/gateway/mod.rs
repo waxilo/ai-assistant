@@ -316,6 +316,24 @@ fn serve(
         // 失败：错误体很小，整段读下来再分类——上游把语义写在 body 的 `code` 里，
         // 光看 HTTP 状态判不出「模型级限流」和「账号级限流」，也认不出 11102。
         let (status, headers, text) = read_error(r);
+        // 上游直接用 401 拒绝了这张票：判死本机账号并上报云端，尽量换下一个账号重发
+        // （别的绑池客户端下一轮同步也会看到判死标记，不再拿它打 401）。
+        if status == 401 {
+            crate::broker::note_token_rejected(dir, &account.token);
+            if ban.len() + 1 < routing::FAILOVER_MAX_TRIES {
+                ban.push(account.id.clone());
+                api_log(
+                    dir,
+                    &account.name,
+                    model.as_deref(),
+                    peer,
+                    false,
+                    "上游 401（凭证已判死），换号重发",
+                    started.elapsed(),
+                );
+                continue;
+            }
+        }
         let kind = routing::classify(status, text.as_bytes());
         let note = apply_policy(&account, model.as_deref(), kind, &headers, text.as_bytes());
 

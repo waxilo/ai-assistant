@@ -787,9 +787,11 @@ pub async fn choose_account(
         return None;
     }
     let candidates = billing_candidates(&all, &settings.billing_account_ids);
+    // 已被官方 401 判死的账号不再参与选号（直到续签 / 同步换到新票把标记清掉），
+    // 限流重试时已试败的账号也严格剔除：再试一次只会再吃一个 429。
     let usable_accounts: Vec<_> = candidates
         .into_iter()
-        .filter(|a| !ban.iter().any(|b| b == &a.id))
+        .filter(|a| a.invalidated_at.is_none() && !ban.iter().any(|b| b == &a.id))
         .collect();
     if usable_accounts.is_empty() {
         return None;
@@ -821,12 +823,18 @@ pub async fn choose_account(
     let snaps: Vec<Option<ledger::CreditFact>> =
         usable.iter().map(|a| store.fact_of(&a.id)).collect();
     let mut readings: Vec<ledger::Reading> = Vec::new();
+    // 顺手拉积分时被官方 401 拒绝的 token：等账号落盘之后再标死/上报，
+    // 避免与下面「选中账号续签成功 → 重新保存」互相覆盖。
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for (i, acct) in usable.iter().enumerate() {
         if !snapshot_stale(snaps[i].as_ref().map(|f| f.at.as_str())) {
             continue;
         }
         let host = commands::account_host(acct);
         let view = fetch_resource_view(&API_CLIENT, &host, &acct.token).await;
+        if view.auth_rejected {
+            rejected_tokens.push(acct.token.clone());
+        }
         readings.push(ledger::Reading {
             id: acct.id.clone(),
             packages: view.packages,
@@ -875,6 +883,9 @@ pub async fn choose_account(
                 ),
             );
         }
+    }
+    for token in &rejected_tokens {
+        crate::broker::note_token_rejected(dir, token);
     }
     Some(account)
 }
