@@ -1046,3 +1046,117 @@ test("老 payload 迁移：一池一段 JSON 摊成行表，成功后删掉 payl
   const again = await migrateLegacyPayload(env.DB);
   assert.equal(again.skipped, true);
 });
+
+// ── 云端 token 判死（401 上报）────────────────────────────────────────────
+
+test("任一客户端上报 401：只判死匹配的那张 token，重报幂等且不动版本", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [item("a"), item("b")]);
+  const before = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(before.data.items[0].invalidated_at, null);
+
+  const r = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    actor: "client-a",
+    body: { access_token: "at-a" },
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.matched, 1);
+  assert.equal(r.data.marked, 1);
+  assert.equal(r.data.version, 1);
+
+  const got = await call(env, "GET", `/v1/pool/${uuid}`);
+  const a = got.data.items.find((i) => i.key === "a");
+  const b = got.data.items.find((i) => i.key === "b");
+  assert.ok(a.invalidated_at > 0, "命中的 token 必须带上判死时刻");
+  assert.equal(b.invalidated_at, null, "别的 token 不许被连坐");
+
+  const again = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    actor: "client-b",
+    body: { token: "at-a" },
+  });
+  assert.equal(again.status, 200);
+  assert.equal(again.data.marked, 0, "重复上报幂等");
+  assert.equal(again.data.version, 1, "已判死不推进版本号");
+
+  const miss = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    body: { access_token: "at-不存在" },
+  });
+  assert.equal(miss.status, 200);
+  assert.equal(miss.data.matched, 0);
+  assert.equal((await call(env, "POST", `/v1/pool/${uuid}/invalidate`, { body: {} })).status, 400);
+});
+
+test("同一张已判死的票再提交整池也不能洗白；不同 token 的新票可以覆盖并清掉标记", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [item("a")]);
+  const inv = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    body: { access_token: "at-a" },
+  });
+  const deadAt = (await call(env, "GET", `/v1/pool/${uuid}`)).data.items[0].invalidated_at;
+  assert.ok(deadAt > 0);
+
+  // 同 token 提交：哪怕 invalidated_at 没带 / 写 null，也不能洗白
+  let lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  assert.equal(lease.data.version, inv.data.version);
+  let put = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m1",
+    body: { version: lease.data.version, items: [item("a", { invalidated_at: null })] },
+  });
+  assert.equal(put.status, 200);
+  let got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, "at-a");
+  assert.equal(got.data.items[0].invalidated_at, deadAt, "同票在服务端永远洗不白");
+
+  // 另一台机器拿不同 token 提交：可以覆盖这条已判死条目，并清掉标记
+  lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m2" });
+  put = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m2",
+    body: {
+      version: lease.data.version,
+      items: [item("a", { access_token: "at-fresh", refresh_token: "rt-fresh" })],
+    },
+  });
+  assert.equal(put.status, 200);
+  got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, "at-fresh");
+  assert.equal(got.data.items[0].invalidated_at, null, "不同 token 覆盖后判死标记清掉");
+
+  // 旧 token 的迟到上报不会误伤新票
+  const late = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    body: { access_token: "at-a" },
+  });
+  assert.equal(late.data.matched, 0);
+  assert.equal(late.data.marked, 0);
+  got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, "at-fresh");
+  assert.equal(got.data.items[0].invalidated_at, null);
+});
+
+test("死票不能顶掉另一张活票（不同 token 且提交自带 invalidated_at 时保留旧活行）", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [item("a", { access_token: "at-live", refresh_token: "rt-live" })]);
+  const lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  const put = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m1",
+    body: {
+      version: lease.data.version,
+      items: [
+        item("a", {
+          access_token: "at-dead-other",
+          refresh_token: "rt-dead-other",
+          invalidated_at: 12345,
+        }),
+      ],
+    },
+  });
+  assert.equal(put.status, 200);
+  const got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, "at-live", "池里仍是活票");
+  assert.equal(got.data.items[0].invalidated_at, null);
+
+  const r = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    body: { access_token: "at-live" },
+  });
+  assert.equal(r.data.marked, 1);
+  assert.equal(r.data.version, 2, "新判死推进版本");
+});

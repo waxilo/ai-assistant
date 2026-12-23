@@ -48,6 +48,16 @@ async function ensureRenewerColumn(db, log) {
 }
 
 /**
+ * 老库升级：`pool_items.invalidated_at` 是后加的列（云端 token 被 401 判死的标记）。
+ * 老行默认为 NULL（没有被判死），语义就是「可用」。
+ */
+async function ensureInvalidatedColumn(db, log) {
+  if (await hasColumn(db, 'pool_items', 'invalidated_at')) return;
+  await db.prepare('ALTER TABLE pool_items ADD COLUMN invalidated_at BIGINT NULL').run();
+  log('schema_migrated', { table: 'pool_items', column: 'invalidated_at' });
+}
+
+/**
  * 老库升级：`pools.payload`（一池一段 JSON）→ `pool_items`（一行一条）。
  *
  * 幂等：条目用 INSERT IGNORE 写入（重复执行不会拿旧 JSON 盖掉已经写进来的新行），
@@ -82,5 +92,6 @@ export async function migrateLegacyPayload(db, log = () => {}) {
 export async function ensureSchema(db, log = () => {}) {
   for (const stmt of schemaStatements()) await db.prepare(stmt).run();
   await ensureRenewerColumn(db, log);
+  await ensureInvalidatedColumn(db, log);
   await migrateLegacyPayload(db, log);
 }

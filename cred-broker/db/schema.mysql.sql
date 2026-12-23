@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS pool_items (
   expires_at    BIGINT       NULL,
   rt_expires_at BIGINT       NULL,
   updated_at    BIGINT       NULL,
+  -- 这张凭证（access_token）已被任一客户端用出 HTTP 401 的时间（epoch 毫秒）。
+  -- NULL = 未被判死；非 NULL = 不可用，任何客户端都不该再采纳它。
+  -- 同一 token 的提交不能洗白这个标记；只有 token 不同的新凭证可以覆盖整条并清掉它。
+  invalidated_at BIGINT      NULL,
   deleted_at    BIGINT       NULL,
   PRIMARY KEY (pool_uuid, item_key),
   -- 「这一池的活条目」是每次 GET / lease / 提交都要走的形状；墓碑靠 deleted_at 过滤。

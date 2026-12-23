@@ -205,6 +205,8 @@ export function normalizeItem(raw) {
     expires_at: ms(raw.expires_at),
     rt_expires_at: ms(raw.rt_expires_at),
     updated_at: ms(raw.updated_at),
+    // 云端 token 被任一客户端用出 401 后的判死时刻。老条目 / 正常条目为 null。
+    invalidated_at: ms(raw.invalidated_at),
   };
 }
 
@@ -247,7 +249,7 @@ export function normalizeRevive(list) {
  * 入口（提交）**不看**它 —— 客户端不传墓碑，删除用「本轮没出现」表达。
  */
 const ITEM_COLUMNS =
-  "item_key, region, name, phone, email, access_token, refresh_token, expires_at, rt_expires_at, updated_at, deleted_at";
+  "item_key, region, name, phone, email, access_token, refresh_token, expires_at, rt_expires_at, updated_at, invalidated_at, deleted_at";
 
 /** 库行 → 接口条目（字段名与 normalizeItem 的输出一致，客户端一套结构吃两种来源） */
 function itemFromRow(row) {
@@ -263,6 +265,7 @@ function itemFromRow(row) {
     expires_at: num(row.expires_at),
     rt_expires_at: num(row.rt_expires_at),
     updated_at: num(row.updated_at),
+    invalidated_at: num(row.invalidated_at),
     deleted_at: num(row.deleted_at),
   };
 }
@@ -302,7 +305,7 @@ async function readPoolItems(db, uuid) {
  */
 export async function insertItems(db, uuid, items, { revive = true } = {}) {
   if (!items.length) return;
-  const tuples = items.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
+  const tuples = items.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
   const params = [];
   for (const it of items) {
     params.push(
@@ -317,6 +320,7 @@ export async function insertItems(db, uuid, items, { revive = true } = {}) {
       it.expires_at,
       it.rt_expires_at,
       it.updated_at,
+      it.invalidated_at ?? null,
       null // deleted_at：新写的行一律是活的
     );
   }
@@ -333,7 +337,7 @@ export async function insertItems(db, uuid, items, { revive = true } = {}) {
         "ON DUPLICATE KEY UPDATE region = new.region, name = new.name, phone = new.phone, " +
         "email = new.email, access_token = new.access_token, refresh_token = new.refresh_token, " +
         "expires_at = new.expires_at, rt_expires_at = new.rt_expires_at, updated_at = new.updated_at, " +
-        "deleted_at = NULL"
+        "invalidated_at = new.invalidated_at, deleted_at = NULL"
     )
     .bind(...params)
     .run();
@@ -625,6 +629,39 @@ async function aggregateStaleTombs(db, uuid, actor, at) {
   return victims.length;
 }
 
+/** 这张条目的凭证身份：access_token 优先，空时退回 refresh_token。 */
+function credentialId(item) {
+  const at = str(item.access_token);
+  if (at) return `at:${at}`;
+  const rt = str(item.refresh_token);
+  return rt ? `rt:${rt}` : "";
+}
+
+/**
+ * 提交前与库里旧行对账判死标记（`invalidated_at`）。旧行包含墓碑，按 key 对齐。
+ *
+ * 客户端看到 401 后会把 token 标死并上报；这里保证整池提交不会把结论弄丢，也允许
+ * 重新登录后的新票救场：
+ * 1. 旧行已判死 + 提交的是**同一张票** ⇒ 保留原判死时间（写 null 也不能洗白）；
+ * 2. 旧行已判死 + 提交的是**不同的票** ⇒ 允许覆盖整条，以提交的标记为准（活票为 null）；
+ * 3. 旧行是活票 + 提交的是一张死票且凭证不同 ⇒ 拒绝用死票顶掉活票，保留旧活行。
+ */
+function reconcileInvalidation(items, existingByKey) {
+  return items.map((item) => {
+    const old = existingByKey.get(item.key);
+    if (!old) return item;
+    const oldId = credentialId(old);
+    const same = oldId !== "" && oldId === credentialId(item);
+    if (old.invalidated_at != null) {
+      return same ? { ...item, invalidated_at: old.invalidated_at } : item;
+    }
+    if (old.deleted_at === null && !same && item.invalidated_at != null) {
+      return { ...old, deleted_at: null };
+    }
+    return item;
+  });
+}
+
 /**
  * 提交整池（CAS）：版本 +1、归还闸、用本轮条目重写池内容。
  *
@@ -671,13 +708,21 @@ export async function commitPool(db, uuid, actor, version, rawItems, revive, at)
       items.filter((i) => !tombstoned.has(i.key) || reviveSet.has(i.key)),
       tombs
     );
+    // 判死标记必须与库里旧行对账：同票不能洗白、不同票可覆盖、死票不能顶活票。
+    // 读全部旧行（含墓碑）：同一事务内、CAS 已拿到池行锁，结论不会被并发提交打穿。
+    const { results: oldRows } = await tx
+      .prepare(`SELECT ${ITEM_COLUMNS} FROM pool_items WHERE pool_uuid = ?`)
+      .bind(uuid)
+      .all();
+    const existingByKey = new Map(oldRows.map((row) => [row.item_key, itemFromRow(row)]));
+    const prepared = reconcileInvalidation(keep, existingByKey);
 
     await tx
       .prepare("UPDATE pool_items SET deleted_at = ? WHERE pool_uuid = ? AND deleted_at IS NULL")
       .bind(at, uuid)
       .run();
-    await insertItems(tx, uuid, keep);
-    return { count: keep.length, ignored: items.length - keep.length };
+    await insertItems(tx, uuid, prepared);
+    return { count: prepared.length, ignored: items.length - keep.length };
   });
 
   if (result) {
@@ -741,6 +786,54 @@ export async function deletePool(db, uuid, actor, at) {
   if (!removed) return { kind: "gone" };
   await logEvent(db, uuid, "deleted", actor, null, at);
   return { kind: "ok" };
+}
+
+/**
+ * 任一客户端拿某张云端 token 收到 HTTP 401 后上报：把池里**当前仍是这张 token** 的条目
+ * 标成不可用（`invalidated_at = at`），并以 CAS 同款的池行锁顺序串行化。
+ *
+ * - 按 **access_token 精确匹配**，不按 key：key 会因手机号补齐 / 改名漂移，出 401 的就是这张票本身；
+ * - 若池里早换成了别的 token（`matched === 0`）=> 什么都不改（不能误伤新票）；
+ * - 幂等：重复上报同一张已判死的票 `marked === 0`，不再推进版本号；
+ * - 标记变化时 `pools.version + 1`：让正在租约里的旧副本提交 CAS 失败，避免拿旧快照盖回来。
+ */
+export async function invalidateToken(db, uuid, token, actor, at) {
+  const res = await db.transaction(async (tx) => {
+    // 先锁池行：与 commitPool 的 CAS（也是先 UPDATE pools）同一加锁顺序，避免死锁。
+    const pool = await tx
+      .prepare("SELECT version FROM pools WHERE uuid = ? FOR UPDATE")
+      .bind(uuid)
+      .first();
+    if (!pool) return { kind: "gone" };
+    const matchedRow = await tx
+      .prepare("SELECT COUNT(*) AS n FROM pool_items WHERE pool_uuid = ? AND access_token = ?")
+      .bind(uuid, token)
+      .first();
+    const matched = Number(matchedRow?.n ?? 0);
+    if (!matched) return { kind: "ok", matched: 0, marked: 0, version: Number(pool.version) };
+    const upd = await tx
+      .prepare(
+        "UPDATE pool_items SET invalidated_at = ? " +
+          "WHERE pool_uuid = ? AND access_token = ? AND invalidated_at IS NULL"
+      )
+      .bind(at, uuid, token)
+      .run();
+    const marked = changes(upd);
+    let version = Number(pool.version);
+    if (marked > 0) {
+      await tx
+        .prepare("UPDATE pools SET version = version + 1, updated_at = ? WHERE uuid = ?")
+        .bind(at, uuid)
+        .run();
+      version += 1;
+    }
+    return { kind: "ok", matched, marked, version };
+  });
+  if (res.kind === "gone") return res;
+  if (res.marked > 0) {
+    await logEvent(db, uuid, "invalidated", actor, `云端 token 判死：${res.marked} 条`, at);
+  }
+  return res;
 }
 
 // ── 路由 ──────────────────────────────────────────────────────────────────
@@ -835,6 +928,18 @@ export async function handle(request, env) {
     }
 
     return json({ error: "method_not_allowed" }, 405);
+  }
+
+  // POST /v1/pool/:uuid/invalidate —— 任一客户端拿云端 token 触发 401 后上报判死
+  if (tail === "invalidate" && seg.length === 4) {
+    if (method !== "POST") return json({ error: "method_not_allowed" }, 405);
+    const body = await readJson(request);
+    if (!body) return json({ error: "bad_json" }, 400);
+    const token = str(body.access_token) || str(body.token);
+    if (!token) return json({ error: "bad_token" }, 400);
+    const r = await invalidateToken(db, uuid, token, actorOf(request, body), at);
+    if (r.kind === "gone") return json({ error: "gone", now: at }, 404);
+    return json({ ok: true, matched: r.matched, marked: r.marked, version: r.version, now: at });
   }
 
   // /v1/pool/:uuid/renewer 与 /v1/pool/:uuid/renewer/release

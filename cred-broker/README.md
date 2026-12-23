@@ -136,6 +136,7 @@ cred-broker 提供两样东西：
 | POST | `/v1/pool/:uuid/renewer/release` | 清空续签设备，body `{ renewer }`（只有当前那台成功） |
 | GET | `/v1/pool/:uuid/renewer` | 读当前续签设备（不记审计，10 秒回落会轮询） |
 | PUT | `/v1/pool/:uuid` | 提交整池（CAS），body `{ version, items }` |
+| POST | `/v1/pool/:uuid/invalidate` | 任一客户端把云端 token 用出 HTTP 401 后上报判死，body `{ access_token }` |
 | POST | `/v1/pool/:uuid/abort` | 放弃 + 记冷却，body `{ note? }` |
 | DELETE | `/v1/pool/:uuid` | 删池（= 解绑） |
 
@@ -238,6 +239,27 @@ cred-broker 提供两样东西：
 提交前已是墓碑、又没点名的条目整条跳过（令牌也保留原样），条数在响应的 `ignored` 里如实回报。
 这就是「墓碑粘住」：一台还留着旧副本的机器无法靠「原样再传一次」撤销别处的删除。
 
+### 云端 token 判死（`invalidated_at`）与 POST /v1/pool/:uuid/invalidate
+
+任一客户端拿云端池里的 token 打官方接口收到 **HTTP 401** 后，上报 `{ access_token }`：
+服务端只把 `access_token` 精确匹配的条目置 `invalidated_at = now`（匹配 0 条返回
+`matched: 0`，不动版本；判死成功则 `version + 1`，租约内旧副本的提交会 409）。
+提交入口同样对账，三条规则：
+
+1. 旧行已判死 + 提交的是**同一张票** ⇒ 保留旧 `invalidated_at`（写 `null` 也不能洗白）；
+2. 旧行已判死 + 提交的是**不同 token**（重新登录 / 续签到新票）⇒ 允许覆盖并清掉标记；
+3. 旧行是活票 + 提交的是死票且 token 不同 ⇒ 拒绝用死票顶掉活票，保留旧活行。
+
+客户端侧同语义：云端已判死的条目不再被采纳；本机同 token 账号同步标死并跳过选号 /
+回写；本机不同 token 的活票可覆盖它。上报失败（离线等）时客户端下一次整池提交
+把本机 `invalidated_at` 带上去，结论同样落地。
+
+```json
+// 200
+{ "ok": true, "matched": 1, "marked": 1, "version": 2, "now": 1760000000000 }
+// 404 池已不存在 → { "error": "gone", ... }
+```
+
 ### POST /v1/pool/:uuid/abort
 
 ```json
@@ -331,7 +353,8 @@ MySQL 的 `UPDATE` 默认上报「真正改变了值的行数」，而 SQLite/D1
   "refresh_token": "…",
   "expires_at": 1760000000000,
   "rt_expires_at": 1770000000000,
-  "updated_at": 1759900000000
+  "updated_at": 1759900000000,
+  "invalidated_at": null
 }
 ```
 
