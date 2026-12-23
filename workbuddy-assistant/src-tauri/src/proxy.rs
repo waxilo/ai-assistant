@@ -1419,6 +1419,15 @@ fn stream_response(
     path: &str,
 ) {
     let status = resp.status().as_u16();
+    // 官方接口用这张票回 401：这张凭证已被吊销，本机标死并上报云端（判死跨机生效）。
+    if status == 401 {
+        crate::broker::note_token_rejected(dir, &account.token);
+        let _ = stealth::journal_append(
+            dir,
+            "proxy_auth_rejected",
+            &format!("上游返回 401：账号「{}」的凭证已判死（后续不再选它）", account.name),
+        );
+    }
     // 诊断用：上游返回 4xx/5xx 时落盘，便于区分「代理自己回的 400」与「上游 400 透传」
     if status >= 400 {
         let _ = stealth::journal_append(
@@ -1632,6 +1641,11 @@ async fn choose_account(
     // 这里**不给账号配积分读数**：路由排序直接用台账本身（见下方 `store.fact_of`），
     // 在这儿再配一份投影就是第二个会漂移的口径 —— 而漂移正是这次要消掉的东西。
     let candidates = billing_candidates(&all, &settings.billing_account_ids);
+    // 已被官方 401 判死的账号不再参与选号（直到续签/同步换到新票把标记清掉）
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|a| a.invalidated_at.is_none())
+        .collect();
     // 限流重试时已试败的账号严格剔除：再试一次只会再吃一个 429
     let accounts: Vec<_> = candidates
         .into_iter()
@@ -1661,6 +1675,9 @@ async fn choose_account(
     let snaps: Vec<Option<ledger::CreditFact>> =
         usable.iter().map(|a| store.fact_of(&a.id)).collect();
     let mut readings: Vec<ledger::Reading> = Vec::new();
+    // 本轮顺手拉积分时被官方 401 拒绝的 token：等账号落盘之后再标死/上报，
+    // 避免与下面「选中账号续签成功 → 重新保存」互相覆盖。
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for (i, acct) in usable.iter().enumerate() {
         // 快照还新鲜就不打这一趟接口（`None` = 从没读到过，同样要拉）
         if !snapshot_stale(snaps[i].as_ref().map(|f| f.at.as_str())) {
@@ -1668,6 +1685,9 @@ async fn choose_account(
         }
         let host = commands::account_host(acct);
         let view = fetch_resource_view(&API_CLIENT, &host, &acct.token).await;
+        if view.auth_rejected {
+            rejected_tokens.push(acct.token.clone());
+        }
         readings.push(ledger::Reading {
             id: acct.id.clone(),
             packages: view.packages,
@@ -1726,6 +1746,9 @@ async fn choose_account(
                 ),
             );
         }
+    }
+    for token in &rejected_tokens {
+        crate::broker::note_token_rejected(dir, token);
     }
     if let Some(conv) = conv {
         // 记录「该会话 × 模型上次选了谁」，仅供动态判变化（见 `sticky_put`）；

@@ -1792,6 +1792,10 @@ pub(crate) async fn fetch_samples(accounts: &[Account]) -> (String, Vec<ledger::
         }
         let host = account_host(a);
         let view = checkin::fetch_resource_view(&client, &host, &a.token).await;
+        if view.auth_rejected {
+            // 采样只是只读顺手拉积分；401 同样说明这张票已吊销 → 上报云端判死
+            crate::broker::report_invalid_token_bg(&a.token);
+        }
         readings.push(ledger::Reading {
             id: a.id.clone(),
             packages: view.packages,

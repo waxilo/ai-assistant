@@ -123,6 +123,11 @@ pub struct BrokerConfig {
     /// 没有它的话，「本机没有任何云端账号」与「还没登记过」是同一个空集，
     /// 每次同步都会把刚上传的本机登录账号误登记成云端。
     pub origin_seeded: bool,
+    /// 最近一次成功同步时云端池里**在线（非墓碑）**的条目 key 集合。
+    ///
+    /// 与 `cloud_ids`（来源：决定续签归属）分开：这份只回答「云端现在有没有这条」，
+    /// 供界面给「本地登录 + 已上传云端」的账号显示双标签，不参与续签 / 合并判断。
+    pub cloud_keys: Vec<String>,
     /// 本机是否已经见过「续签设备」这套机制（升级迁移用，只做一次）。
     ///
     /// 老池的 `renewer` 一开始是 NULL。第一次同步时若仍是 NULL，本机主动认领一次，
@@ -879,6 +884,52 @@ pub fn origin_of(account: &Account) -> &'static str {
     }
 }
 
+/// 这个账号在云端池里也有一条吗？（给「本地登录 + 云端」双标签用）
+///
+/// 判据：最近一次成功同步落下的云端活跃 key 集合（[`BrokerConfig::cloud_keys`]），
+/// 且没有正等待同步给云端的删除。解绑 / 改池 / 删云端后不再为真。
+/// 只影响展示，不参与续签归属（那是 `cloud_ids` 的事）。
+/// 账号的 key 是否出现在云端活跃清单里、且没有待同步的删除。
+fn cloud_key_listed(keys: &[String], deleted_keys: &[String], key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty()
+        && !deleted_keys.iter().any(|d| d.trim() == key)
+        && keys.iter().any(|k| k.trim() == key)
+}
+
+pub fn on_cloud(account: &Account) -> bool {
+    let key = item_key_of(account);
+    mutate(|s| cloud_key_listed(&s.cfg.cloud_keys, &s.cfg.deleted_keys, &key)).unwrap_or(false)
+}
+
+/// 记录「最近一次成功提交后云端活跃条目」的 key 集合（落盘失败下次同步会重记）。
+fn set_cloud_keys(keys: Vec<String>) {
+    let mut keys: Vec<String> = keys
+        .into_iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let written = mutate(|s| {
+        if s.cfg.cloud_keys == keys {
+            return Ok(());
+        }
+        s.cfg.cloud_keys = keys;
+        save_config(&s.dir, &s.cfg)
+    });
+    if let Some(Err(e)) = written {
+        let dir = data_dir().unwrap_or_default();
+        crate::logs::push(
+            &dir,
+            crate::logs::CAT_SYSTEM,
+            "凭证池",
+            false,
+            format!("云端条目清单落盘失败：{e}（界面的云端标签可能滞后，下次同步会重新记录）"),
+        );
+    }
+}
+
 /// 续签三分类里本机视角的类别（手动导入类只在 2api 存在，见那边的实现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenewClass {
@@ -936,6 +987,8 @@ fn set_uuid(uuid: Option<String>) -> Result<(), String> {
         s.cfg.cloud_ids.clear();
         s.cfg.origin_seeded = false;
         s.cfg.renewer_seen = false;
+        // 「云端现在有哪些 key」是跟着某一池的读数：解绑 / 换池后不能留着旧池的
+        s.cfg.cloud_keys.clear();
         // 「待删除 / 待恢复」和墓碑都是相对某一池的：
         // 换池后旧 key 与旧账号 id 没有意义，也不该在新池上生效
         s.cfg.deleted_keys.clear();
@@ -1091,6 +1144,9 @@ pub struct PoolItem {
     pub expires_at: Option<i64>,
     pub rt_expires_at: Option<i64>,
     pub updated_at: Option<i64>,
+    /// 这张云端 token 被任一客户端用出 HTTP 401 的时刻（毫秒）。非空 = 不可用：
+    /// 本机不再采纳它；同一张票的提交不能洗白标记，token 不同的新凭证可以覆盖。
+    pub invalidated_at: Option<i64>,
     /// 逻辑删除时间（服务端墓碑）。`items` 里不会出现；只在响应顶层的 `deleted` 里出现。
     pub deleted_at: Option<i64>,
 }
@@ -1120,6 +1176,7 @@ pub fn to_item(account: &Account) -> PoolItem {
         expires_at: acct_expiry(account),
         rt_expires_at: account.rt_expires_at,
         updated_at: Some(chrono::Utc::now().timestamp_millis()),
+        invalidated_at: account.invalidated_at,
         deleted_at: None,
     }
 }
@@ -1159,7 +1216,7 @@ pub fn account_from_item(item: &PoolItem) -> Account {
         created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         last: None,
         checked_today: None,
-        invalidated_at: None,
+        invalidated_at: item.invalidated_at,
         renew_blocked_until: None,
     }
 }
@@ -1275,15 +1332,28 @@ fn account_usable(account: &Account, now: i64) -> bool {
     acct_expiry(account).map(|exp| exp > now).unwrap_or(true)
 }
 
-/// 池里那一条现在还能用吗？判据与 [`account_usable`] 对称（池里没有 `invalidated` 标记）。
+/// 池里那一条现在还能用吗？判据与 [`account_usable`] 对称（含 `invalidated_at` 判死标记）。
 fn item_usable(item: &PoolItem, now: i64) -> bool {
-    if item.access_token.trim().is_empty() {
+    if item.access_token.trim().is_empty() || item.invalidated_at.is_some() {
         return false;
     }
     if !item.refresh_token.trim().is_empty() {
         return !crate::refresh::rt_is_expired(item.rt_expires_at, now);
     }
     item_expiry(item).map(|exp| exp > now).unwrap_or(true)
+}
+
+/// 本机账号与池里那条是不是**同一张票**（access_token 优先，空时退回 refresh_token）。
+///
+/// 用于「已判死的云端 token 不能被同一张票洗白」与「不同 token 可以覆盖它」的判据；
+/// 不能拿「同一个账号」当判据：同一账号换过票后 token 本身就变了。
+fn same_pool_token(account: &Account, item: &PoolItem) -> bool {
+    let at = item.access_token.trim();
+    if !at.is_empty() {
+        return at == account.token.trim();
+    }
+    let rt = item.refresh_token.trim();
+    !rt.is_empty() && account.refresh_token.as_deref().map(str::trim) == Some(rt)
 }
 
 /// 打码 → 完整：池里那份带着**同一账号**的完整手机号时，把本机的打码手机号换回来。
@@ -1520,6 +1590,19 @@ fn merge_into(
         if item.deleted_at.is_some() {
             continue;
         }
+        // 云端已判死：同 token 的本机账号一并标死（别继续拿死票打 401）；
+        // 不同 token 的活票不标，留给回写方向覆盖云端那条。
+        if item.invalidated_at.is_some() {
+            if let Some(a) = accounts.iter_mut().find(|a| {
+                item_key_of(a) == item.key.trim() || same_subject(&a.token, &item.access_token)
+            }) {
+                if same_pool_token(a, item) && a.invalidated_at.is_none() {
+                    a.invalidated_at = item.invalidated_at;
+                    changed += 1;
+                }
+            }
+            continue;
+        }
         // 失效条目连「建新账号」都不做：否则本机凭空多出一条签不动的账号，
         // 界面上看着像有、续签时才发现是死的。
         if !item_usable(item, now) {
@@ -1555,24 +1638,32 @@ fn write_back_allowed(account: &Account) -> bool {
 
 /// 本地 → 云端：本机这份该不该盖掉池里那条？
 ///
-/// 与 [`adopt`] 同一套优先级，方向相反。本机不可用时绝不回写 ——
-/// 死票一旦进池，会把所有绑池机器一起污染。
+/// 来源优先级与 [`adopt`] 对称：本机不可用时绝不回写（死票一旦进池会污染所有绑池机器）。
 ///
-/// 本地登录不再「可用就无条件压过」：池里那份**可用且严格更新**（iat 更新）时本机不回写，
-/// 等下一轮本机续签把 iat 追过去再写。否则两台机器把同一账号都做成本地登录时，旧票会把
-/// 别的机器刚登录/续签传上来的新票作废，两边来回互盖永不收敛，续签设备恰好在旧票窗口
-/// 动手还会把活链续死。权威性靠「更新」而不是靠「身份」：本机续签一次 iat 就超过池里那份；
-/// 输了的本机副本由 [`adopt`] 的不可用换血救回。池里那份不可用（链过期等）仍然直接盖
-/// —— 那是救场方向，不设新旧闸。
+/// - **本地登录（`RenewClass::Local`）**：账号在本机无条件自动续签，两边都可用时保留本机
+///   这份并覆盖云端 —— 本机登录的凭证就是这条链的权威来源，不需要等它「更新」才压过去。
+/// - **云端同步（`RenewClass::Cloud`）**：本机只是副本，只有严格更新（本机刚续签过）才回写，
+///   否则旧副本会把别的机器续上来的新票盖回去；等本机续签把 iat 追过去再写。
+/// - 云端那条**不可用**（判死 / 续签链过期 / 无链又已过期）：本地可用直接覆盖（救场方向
+///   不设新旧闸）；但云端已被 401 判死时判据是凭证本身 —— 同一张票不能洗白标记，
+///   只有 token 不同的可用本地票才能覆盖它。
 fn should_upload(account: &Account, item: &PoolItem, class: RenewClass, now: i64) -> bool {
     if !write_back_allowed(account) || !account_usable(account, now) {
         return false;
+    }
+    // 云端这张票已被 401 判死：**只有不同 token 的可用本地票能覆盖它**。
+    // 同一张票不能把判死标记洗白；判断判据是凭证本身，不是「同一个账号」。
+    if item.invalidated_at.is_some() {
+        return !same_pool_token(account, item);
     }
     if !item_usable(item, now) {
         return true;
     }
     match class {
-        RenewClass::Local | RenewClass::Cloud => local_is_newer(account, item),
+        // 本地登录过 ⇒ 保留本地这份（本机无条件自动续签，是这条链的权威来源）
+        RenewClass::Local => true,
+        // 云端同步来的副本：只有严格更新（本机刚续签过）才回写
+        RenewClass::Cloud => local_is_newer(account, item),
     }
 }
 
@@ -1602,15 +1693,26 @@ fn union_pool(
             .iter()
             .position(|i| i.key.trim() == key || same_subject(&i.access_token, &acct.token));
         match hit {
-            // 同一个账号池里已经有一条：按来源优先级与新旧决定谁留下（见 [`should_upload`]）。
-            // 本地登录也只在「本机严格更新」时替换 —— 别拿旧票盖掉别的机器刚传的新票。
+            // 同一个账号池里已经有一条：按来源优先级决定谁留下（见 [`should_upload`]）。
+            // 本地登录可用就压过云端那条；云端来源的副本只在严格更新（本机刚续签）时替换。
             Some(idx) => {
+                // 本机已判死的票 + 云端同一张票：把判死标记带上去（热路径上报失败时的兜底）。
+                if same_pool_token(acct, &pool[idx]) && pool[idx].invalidated_at.is_none() {
+                    if let Some(dead_at) = acct.invalidated_at {
+                        pool[idx].invalidated_at = Some(dead_at);
+                    }
+                }
                 let class = renew_class(acct, cloud_ids);
                 if should_upload(acct, &pool[idx], class, now) {
                     pool[idx] = to_item(acct);
                 }
             }
-            None => pool.push(to_item(acct)),
+            // 死票不进池：本机不可用的账号不新增云端条目。
+            None => {
+                if account_usable(acct, now) {
+                    pool.push(to_item(acct));
+                }
+            }
         }
     }
     pool
@@ -1759,6 +1861,84 @@ async fn request(
         .map_err(|_| (FailKind::Denied, "凭证管家返回的不是 JSON".to_string()))
 }
 
+/// 任一客户端拿云端 token 打官方接口收到 HTTP 401 后，向管家上报这张票判死。
+///
+/// 尽力而为：未绑定 / 打不通都只落一条系统日志，**不影响调用方**（调用方已经看到 401）。
+/// 按 `access_token` 精确匹配 —— 池里这张票的 key 可能因手机号补齐 / 改号漂移，
+/// 不能拿 key 当锚点；云端已换成新票时服务端匹配 0 条、不动任何东西。
+pub async fn report_invalid_token(token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let Some(uuid) = uuid() else {
+        return;
+    };
+    if let Err((_, msg)) = request(
+        reqwest::Method::POST,
+        &format!("/v1/pool/{uuid}/invalidate"),
+        Some(serde_json::json!({ "access_token": token })),
+    )
+    .await
+    {
+        if let Some(dir) = data_dir() {
+            crate::logs::push(
+                &dir,
+                crate::logs::CAT_SYSTEM,
+                "凭证池",
+                false,
+                format!("上报云端 token 判死失败（本机已标死，下轮整池同步会把标记带上去）：{msg}"),
+            );
+        }
+    }
+}
+
+/// 异步上报判死（未绑定直接跳过，连任务都不起）。给同步上下文 / 热路径调用。
+pub(crate) fn report_invalid_token_bg(token: &str) {
+    let token = token.trim().to_string();
+    if token.is_empty() || uuid().is_none() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        report_invalid_token(&token).await;
+    });
+}
+
+/// 官方接口用这张 token 收到 HTTP 401：
+/// ① 本机所有持有这张票的账号立刻记 `invalidated_at` 并落盘（下次选号 / 续签不再用它）；
+/// ② 异步上报云端（其它绑池机器下一轮同步就能看到判死标记）。
+///
+/// 反代 / 网关等**没有在改本地账号列表**的 401 路径走这里；
+/// 已经在改账号（如 `checkin::apply_liveness`）的路径只调 [`report_invalid_token_bg`]，
+/// 避免在别人的读写窗口里再 load/save 一次账号文件。
+pub fn note_token_rejected(dir: &Path, token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let mut accounts = crate::accounts::load_accounts(dir);
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut changed = false;
+    for a in accounts.iter_mut() {
+        if a.token.trim() == token && a.invalidated_at.is_none() {
+            a.invalidated_at = Some(now);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = crate::accounts::save_accounts(dir, &accounts) {
+            crate::logs::push(
+                dir,
+                crate::logs::CAT_SYSTEM,
+                "凭证池",
+                false,
+                format!("token 判死落盘失败（本轮仍会按 401 标记，下轮同步会重判）：{e}"),
+            );
+        }
+    }
+    report_invalid_token_bg(token);
+}
+
 #[derive(Deserialize, Debug)]
 struct LeaseResp {
     #[serde(default)]
@@ -1861,6 +2041,9 @@ pub async fn upload(dir: &Path) -> Result<PoolOp, String> {
         s.rt.grace_until = None;
     });
     note_ok(Some(created.version));
+    // 建池请求已把 items 全部放上云端：记下云端活跃 key 清单，界面立刻能显示
+    // 「本地登录 + 云端」双标签（不必等下一轮 sync）。
+    set_cloud_keys(items.iter().map(|i| i.key.clone()).collect());
 
     Ok(PoolOp {
         uuid: created.uuid,
@@ -1919,6 +2102,10 @@ pub async fn link(dir: &Path, raw_uuid: &str) -> Result<PoolOp, String> {
         s.rt.renewer_known = renewer_known;
         s.rt.grace_until = None;
     });
+
+    // 绑定成功时云端已有的活跃条目就是这一份：先记下（紧接着的 sync 若失败也不至于
+    // 丢掉「云端有这条」的展示；sync 成功会用并集后的整池再覆盖一次）。
+    set_cloud_keys(items.iter().map(|i| i.key.clone()).collect());
 
     let mut accounts = accounts::load_accounts(dir);
     // 刚清掉来源标记：本机已有的账号都按「本地」对待 —— 池里那份不许盖掉它们，
@@ -2537,18 +2724,18 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         });
     }
 
-    // ④ 本地 → 云端方向：把**本机比池里更新**的票回写进池。上面只回写「本轮续出来的」，
+    // ④ 本地 → 云端方向：把本机这份回写进池。上面只回写「本轮续出来的」，
     //    这一步兜住「早就换过新票、但从没被传上去」的 —— 最典型：绑池期间在本机重新登录了一次
     //    （accounts.json 里已是新票，云端还停在旧票，别的机器每轮拿到的都是过期票）。
-    //    判据与云端 → 本地方向对称（[`local_is_newer`]），只有严格更新才回写。
+    //    判据见 [`should_upload`]：本地登录可用即保留本地那份；云端来源只在严格更新时回写。
     let mut uploaded = 0usize;
     for acct in accounts.iter() {
         let key = item_key_of(acct);
         if key.trim().is_empty() {
             continue;
         }
-        // 判据与云端 → 本地方向同源（[`should_upload`]）：本地/云端账号都只在严格更新时
-        // 回写（旧票不倒灌池里的新票）；死票在任何情况下都不许进池。
+        // 判据见 [`should_upload`]：本地登录账号可用就覆盖云端（保留本地这份）；
+        // 云端来源账号只在严格更新时回写；死票在任何情况下都不许进池。
         let hit = pool.iter().find(|i| i.key.trim() == key);
         let write = hit.is_some_and(|item| {
             should_upload(acct, item, renew_class(acct, &cloud), now)
@@ -2587,6 +2774,9 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         }
     };
     note_ok(next_version);
+    // 提交成功 = 云端活跃条目就是刚提交的这一份：记下 key 清单，界面据此给
+    // 「本地登录 + 已上传云端」的账号显示双标签（只做展示，不参与续签/合并）。
+    set_cloud_keys(pool.iter().map(|i| i.key.clone()).collect());
     // 刷新「已删除」快照：服务端墓碑 + 本轮从池里消失的条目（待删除 / 别处删的）。
     // 之后按「是否还有活条目对应」清一遍 —— 手机号漂移留下的旧 key 不算删除。
     store_tombstones(
@@ -2652,11 +2842,23 @@ mod tests {
             expires_at: expires,
             rt_expires_at: expires.map(|e| e + 1),
             updated_at: Some(1),
+            invalidated_at: None,
             deleted_at: None,
         }
     }
 
     // ── 身份锚点 ────────────────────────────────────────────────────────
+
+    #[test]
+    fn cloud_key_listed_only_for_live_active_keys() {
+        let keys = vec!["138".to_string()];
+        let none: Vec<String> = vec![];
+        assert!(cloud_key_listed(&keys, &none, "138"));
+        assert!(!cloud_key_listed(&keys, &none, "139"), "云端没有这条");
+        assert!(!cloud_key_listed(&keys, &none, " "), "空 key 永远不算");
+        let del = vec!["138".to_string()];
+        assert!(!cloud_key_listed(&keys, &del, "138"), "等待同步删除的不算还在云端");
+    }
 
     #[test]
     fn key_prefers_phone_then_name_then_local_id() {
@@ -2814,6 +3016,65 @@ mod tests {
         assert!(!write_back_allowed(&a), "判死的票不许参与本地→云端回写");
         a.invalidated_at = None;
         assert!(write_back_allowed(&a));
+    }
+
+    /// 云端 token 被判死（任一客户端 401 上报）：同 token 的本机账号一并标死、不采纳死条目。
+    #[test]
+    fn a_cloud_invalidated_token_marks_the_same_local_token_dead() {
+        let mut accs = vec![acct("n", Some("138"), "same-token")];
+        let mut dead = item("138", "same-token", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert_eq!(merge_into(&mut accs, &[dead], &HashSet::new(), 0), 1);
+        assert_eq!(accs[0].token, "same-token");
+        assert_eq!(accs[0].invalidated_at, Some(5_000));
+    }
+
+    /// 云端那条已判死、但本机持的是**另一张**活票：不跟着标死，回写方向可以覆盖它。
+    #[test]
+    fn a_different_local_token_is_not_marked_by_a_dead_cloud_row() {
+        let mut accs = vec![acct("n", Some("138"), "fresh-local")];
+        let mut dead = item("138", "dead-cloud", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert_eq!(merge_into(&mut accs, &[dead.clone()], &HashSet::new(), 0), 0);
+        assert_eq!(accs[0].invalidated_at, None);
+        assert!(
+            should_upload(&accs[0], &dead, RenewClass::Local, 0),
+            "不同票可以覆盖已判死的云端条目"
+        );
+        let pool = union_pool(&[dead.clone()], &accs, &HashSet::new(), 0);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].access_token, "fresh-local", "覆盖后云端换成活票");
+        assert_eq!(pool[0].invalidated_at, None);
+    }
+
+    /// 同一张已判死的票不能洗白云端标记：即使本机对象上还没落标记，也不许回写。
+    #[test]
+    fn the_same_dead_token_cannot_whitewash_the_cloud_mark() {
+        let a = acct("n", Some("138"), "dead-token");
+        let mut dead = item("138", "dead-token", Some(2_000));
+        dead.invalidated_at = Some(5_000);
+        assert!(!should_upload(&a, &dead, RenewClass::Local, 0));
+        assert!(!should_upload(&a, &dead, RenewClass::Cloud, 0));
+    }
+
+    /// 热路径上报失败兜底：本机已标死的同票账号，下次整池提交把判死时刻带进池里。
+    #[test]
+    fn union_lifts_a_dead_local_token_mark_onto_the_same_cloud_row() {
+        let mut a = acct("n", Some("138"), "same-token");
+        a.invalidated_at = Some(5_000);
+        let cloud = item("138", "same-token", Some(2_000));
+        let pool = union_pool(&[cloud], &[a], &HashSet::new(), 0);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].invalidated_at, Some(5_000));
+    }
+
+    /// 死票不进池：本机独有且已判死的账号不会新增云端条目。
+    #[test]
+    fn a_dead_local_only_account_is_not_added_to_the_pool() {
+        let mut a = acct("n", Some("138"), "dead-only");
+        a.invalidated_at = Some(5_000);
+        let pool = union_pool(&[], &[a], &HashSet::new(), 0);
+        assert!(pool.is_empty());
     }
 
     #[test]
@@ -3206,6 +3467,7 @@ mod tests {
             machine_id: "m-1".into(),
             cloud_ids: vec!["id-1".into()],
             origin_seeded: true,
+            cloud_keys: vec!["138".into()],
             renewer_seen: true,
             deleted_keys: vec![],
             deleted_items: vec![],
@@ -3396,32 +3658,37 @@ mod tests {
         assert!(json.contains("\"accounts\""));
     }
 
-    // ── 本地 → 云端方向（[`local_is_newer`]，`cloud_is_newer` 的反方向）──
+    // ── 本地 → 云端方向（[`should_upload`]）────────────────────────────
     //
-    // 与 [`adopt`] 同一套优先级：本地登录也要**严格更新**才回写（别的机器刚传上来的
-    // 新票不倒灌）；云端账号同一条判据；死票（判死 / 链过期）任何情况下都不进池。
+    // 与 [`adopt`] 同一套来源优先级：本地登录（Local）可用就保留本机这份并覆盖云端
+    // （本机无条件自动续签）；云端来源（Cloud）只在严格更新时回写；死票（判死 /
+    // 链过期）任何情况下都不进池。
 
-    /// 本机重新登录/续签后 iat 追过池里那份：照常回写 —— 权威性靠「更新」，不靠「身份」。
+    /// 本地登录 + 云端也有 + 两边都可用 ⇒ 保留本地登录的账号（覆盖云端）：
+    /// 本地登录账号在本机无条件自动续签，是这条链的权威来源。
     #[test]
-    fn a_usable_local_account_supersedes_the_pool_copy_once_it_is_newer() {
-        let a = acct("n", Some("138"), &jwt_claims("sub-138", 2_000));
-        assert!(should_upload(
-            &a,
-            &item("138", &jwt_claims("sub-138", 1_000), None),
-            RenewClass::Local,
-            0
-        ));
+    fn a_usable_local_login_overwrites_the_cloud_copy_even_when_cloud_is_newer() {
+        let local = acct("n", Some("138"), &jwt_claims("sub-138", 1_000));
+        let cloud = item("138", &jwt_claims("sub-138", 2_000), None);
+        assert!(
+            should_upload(&local, &cloud, RenewClass::Local, 0),
+            "本地登录可用 ⇒ 保留本地这份，不看云端是否签得更晚"
+        );
+        // 整池提交同样保留本地凭证
+        let pool = union_pool(&[cloud], &[local], &HashSet::new(), 0);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].access_token, jwt_claims("sub-138", 1_000));
     }
 
-    /// 池里那份可用且严格更新（另一台机器刚登录/续签传上来的）：本机旧票不回写，
-    /// 等下一轮本机续签追过去 —— 否则两台机器来回互盖，同步永不收敛。
+    /// 云端同步来的副本（Cloud）：池里那份可用且严格更新时本机旧副本不回写，
+    /// 等本机续签追过去 —— 否则两台机器的副本来回互盖，同步永不收敛。
     #[test]
-    fn a_stale_local_account_never_overwrites_a_newer_pool_token() {
+    fn a_stale_cloud_copy_never_overwrites_a_newer_pool_token() {
         let a = acct("n", Some("138"), &jwt_claims("sub-138", 1_000));
         assert!(!should_upload(
             &a,
             &item("138", &jwt_claims("sub-138", 2_000), None),
-            RenewClass::Local,
+            RenewClass::Cloud,
             0
         ));
     }

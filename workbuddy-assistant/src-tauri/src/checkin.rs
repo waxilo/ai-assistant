@@ -389,6 +389,9 @@ pub struct ResourceView {
 /// 本机已判死 + 池里那份与本地不同 → 无条件换血（2026-10-08「本地死票锁死」事故的主修）。
 pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
     if view.auth_rejected {
+        // 官方亲自 401：这张票在哪个绑池机器上都不能再用了 —— 异步上报云端判死
+        // （未绑定 / 上报失败都静默；本机标死照旧生效，下轮整池同步会把标记带上去）。
+        crate::broker::report_invalid_token_bg(&account.token);
         if account.invalidated_at.is_none() {
             account.invalidated_at = Some(chrono::Utc::now().timestamp_millis());
             return true;
