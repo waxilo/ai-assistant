@@ -1394,6 +1394,23 @@ fn rollback_note(result: std::io::Result<()>) -> String {
     }
 }
 
+/// 客户端地址解析层（`client_patch`）是否已按目标端口落定。
+///
+/// 该层只在 Windows 启用：其它平台 `ClientPatcher::sync` 是空操作、永不
+/// `mark_applied`，`applied_port()` 恒为 0。端口比对若无条件并进就绪条件，
+/// macOS 的 `wait_for_takeover` 必然 15 秒超时 → 开启即回滚。
+fn client_patch_ready(port: u16) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::client_patch::applied_port() == port
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = port;
+        true
+    }
+}
+
 fn wait_for_takeover(home: &std::path::Path, dir: &std::path::Path, port: u16) -> bool {
     // 客户端层已提到最前面（见 proxy::spawn），正常 1 秒内就绪；留 15 秒只兜
     // 企业杀软/DLP 把一次文件读写拖到数秒的机器。超时才回滚。
@@ -1405,7 +1422,7 @@ fn wait_for_takeover(home: &std::path::Path, dir: &std::path::Path, port: u16) -
         if status.installed
             && status.alive
             && status.port == port
-            && crate::client_patch::applied_port() == port
+            && client_patch_ready(port)
         {
             return true;
         }
