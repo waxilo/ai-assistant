@@ -30,12 +30,13 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
+            runner: macos-15
             target: universal-apple-darwin
             bundles: app,dmg
           - platform: windows-latest
             target: ""
             bundles: nsis
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner || matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
