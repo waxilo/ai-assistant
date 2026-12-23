@@ -44,7 +44,7 @@ QoderAssistant（`qoder-latest`）**已停止维护**，不再产出新版本；
    `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（本包条目）、
    `package.json`、`package-lock.json` 的**顶层与 `packages[""]` 两处**
    （lock 里每个依赖都有 `version`，**不能 replace_all**，要用带 `"name"` 的上下文一次覆盖相邻两处）
-2. 打 tag 推送：`workbuddy-v0.1.78` / `workbuddy2api-v0.2.17` / `doubao2api-v0.1.3` / `trae-v0.1.47`
+2. 打 tag 推送：`workbuddy-v0.1.83` / `workbuddy2api-v0.2.17` / `doubao2api-v0.1.3` / `trae-v0.1.47`
    （版本以 tag 为准；`qoder-v*` 已停用，不要再打）
 3. CI 构建两个平台 → 由 `scripts/build-latest.mjs` 用 `.sig` 生成 `latest.json`
    （v2 的 `tauri build` 不产 manifest）→ delete+recreate 各自的固定 tag Release
@@ -61,7 +61,7 @@ QoderAssistant（`qoder-latest`）**已停止维护**，不再产出新版本；
 
 | 应用 | 当前版本 | 版本线起点 |
 |---|---|---|
-| WorkBuddyAssistant | `0.1.82` | 0.1.x（自身历史） |
+| WorkBuddyAssistant | `0.1.83` | 0.1.x（自身历史） |
 | WorkBuddy2api | `0.2.17` | 0.2.x（自身历史） |
 | Doubao2api | `0.1.3` | 0.1.x（自身历史） |
 | TraeAssistant | `0.1.47` | 0.1.x（原名 TraeWorkAssistant） |
