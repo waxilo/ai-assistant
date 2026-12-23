@@ -30,7 +30,7 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            runner: macos-15
+            runner: macos-15-intel
             target: universal-apple-darwin
             bundles: app,dmg
           - platform: windows-latest
