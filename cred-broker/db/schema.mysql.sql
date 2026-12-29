@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS pool_items (
   refresh_token LONGTEXT     NOT NULL,
   expires_at    BIGINT       NULL,
   rt_expires_at BIGINT       NULL,
+  -- 签发这条凭证链的设备密钥包：其它机器拿到它才能代续签（20403 设备匹配）。
+  -- 明文直存（方案 A），与 access_token/refresh_token 同等级保护；四字段要么全有值，要么全空。
+  device_id     VARCHAR(128) NULL,
+  machine_id    VARCHAR(128) NULL,
+  public_key_pem LONGTEXT    NULL,
+  private_key_pem LONGTEXT   NULL,
   updated_at    BIGINT       NULL,
   -- 这张凭证（access_token）已被任一客户端用出 HTTP 401 的时间（epoch 毫秒）。
   -- NULL = 未被判死；非 NULL = 不可用，任何客户端都不该再采纳它。

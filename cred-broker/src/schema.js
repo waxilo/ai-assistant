@@ -57,6 +57,22 @@ async function ensureInvalidatedColumn(db, log) {
   log('schema_migrated', { table: 'pool_items', column: 'invalidated_at' });
 }
 
+/** 池条目携带的签发设备密钥包（跨机器代续签用；老库四列一起补齐）。 */
+const POOL_ITEM_DEVICE_COLUMNS = [
+  ['device_id', 'VARCHAR(128) NULL'],
+  ['machine_id', 'VARCHAR(128) NULL'],
+  ['public_key_pem', 'LONGTEXT NULL'],
+  ['private_key_pem', 'LONGTEXT NULL'],
+];
+
+async function ensurePoolItemDeviceColumns(db, log) {
+  for (const [column, ddl] of POOL_ITEM_DEVICE_COLUMNS) {
+    if (await hasColumn(db, 'pool_items', column)) continue;
+    await db.prepare(`ALTER TABLE pool_items ADD COLUMN ${column} ${ddl}`).run();
+    log('schema_migrated', { table: 'pool_items', column });
+  }
+}
+
 /**
  * 老库升级：`pools.payload`（一池一段 JSON）→ `pool_items`（一行一条）。
  *
@@ -93,5 +109,6 @@ export async function ensureSchema(db, log = () => {}) {
   for (const stmt of schemaStatements()) await db.prepare(stmt).run();
   await ensureRenewerColumn(db, log);
   await ensureInvalidatedColumn(db, log);
+  await ensurePoolItemDeviceColumns(db, log);
   await migrateLegacyPayload(db, log);
 }

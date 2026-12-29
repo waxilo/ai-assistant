@@ -194,6 +194,9 @@ export function normalizeItem(raw) {
   const localId = str(raw.local_id);
   const key = str(raw.key) || phone || name || localId;
   if (!key) return null;
+  const privateKey = str(raw.private_key_pem);
+  // 设备密钥包：没有私钥时四个字段一起清空，避免出现「钥匙配错 device_id」的半截组合。
+  const hasDeviceKey = privateKey !== "";
   return {
     region: regionOf(raw, key),
     key,
@@ -207,6 +210,10 @@ export function normalizeItem(raw) {
     updated_at: ms(raw.updated_at),
     // 云端 token 被任一客户端用出 401 后的判死时刻。老条目 / 正常条目为 null。
     invalidated_at: ms(raw.invalidated_at),
+    device_id: hasDeviceKey ? str(raw.device_id) : "",
+    machine_id: hasDeviceKey ? str(raw.machine_id) : "",
+    public_key_pem: hasDeviceKey ? str(raw.public_key_pem) : "",
+    private_key_pem: privateKey,
   };
 }
 
@@ -249,7 +256,7 @@ export function normalizeRevive(list) {
  * 入口（提交）**不看**它 —— 客户端不传墓碑，删除用「本轮没出现」表达。
  */
 const ITEM_COLUMNS =
-  "item_key, region, name, phone, email, access_token, refresh_token, expires_at, rt_expires_at, updated_at, invalidated_at, deleted_at";
+  "item_key, region, name, phone, email, access_token, refresh_token, expires_at, rt_expires_at, updated_at, invalidated_at, device_id, machine_id, public_key_pem, private_key_pem, deleted_at";
 
 /** 库行 → 接口条目（字段名与 normalizeItem 的输出一致，客户端一套结构吃两种来源） */
 function itemFromRow(row) {
@@ -266,6 +273,10 @@ function itemFromRow(row) {
     rt_expires_at: num(row.rt_expires_at),
     updated_at: num(row.updated_at),
     invalidated_at: num(row.invalidated_at),
+    device_id: row.device_id ?? "",
+    machine_id: row.machine_id ?? "",
+    public_key_pem: row.public_key_pem ?? "",
+    private_key_pem: row.private_key_pem ?? "",
     deleted_at: num(row.deleted_at),
   };
 }
@@ -305,7 +316,7 @@ async function readPoolItems(db, uuid) {
  */
 export async function insertItems(db, uuid, items, { revive = true } = {}) {
   if (!items.length) return;
-  const tuples = items.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
+  const tuples = items.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
   const params = [];
   for (const it of items) {
     params.push(
@@ -321,6 +332,10 @@ export async function insertItems(db, uuid, items, { revive = true } = {}) {
       it.rt_expires_at,
       it.updated_at,
       it.invalidated_at ?? null,
+      it.device_id || null,
+      it.machine_id || null,
+      it.public_key_pem || null,
+      it.private_key_pem || null,
       null // deleted_at：新写的行一律是活的
     );
   }
@@ -337,7 +352,9 @@ export async function insertItems(db, uuid, items, { revive = true } = {}) {
         "ON DUPLICATE KEY UPDATE region = new.region, name = new.name, phone = new.phone, " +
         "email = new.email, access_token = new.access_token, refresh_token = new.refresh_token, " +
         "expires_at = new.expires_at, rt_expires_at = new.rt_expires_at, updated_at = new.updated_at, " +
-        "invalidated_at = new.invalidated_at, deleted_at = NULL"
+        "invalidated_at = new.invalidated_at, device_id = new.device_id, " +
+        "machine_id = new.machine_id, public_key_pem = new.public_key_pem, " +
+        "private_key_pem = new.private_key_pem, deleted_at = NULL"
     )
     .bind(...params)
     .run();
@@ -663,6 +680,28 @@ function reconcileInvalidation(items, existingByKey) {
 }
 
 /**
+ * 设备私钥对账：**提交没带私钥时，继承库里该 key 已有的非空私钥**。
+ *
+ * 为什么必须有这一步：老版本客户端（或只回写 token 的流程）提交整池时根本不传私钥字段，
+ * 若直接整行覆盖，它们每半小时同步一次就会把别处刚上传的私钥洗成空。而同一链的续签轮换
+ * 只换 token、不换设备密钥，所以「没带私钥」的正确语义是「沿用上次的」，而不是「清空」。
+ */
+export function reconcileDeviceKeys(items, existingByKey) {
+  return items.map((item) => {
+    if (item.private_key_pem) return item;
+    const old = existingByKey.get(item.key);
+    if (!old || !old.private_key_pem) return item;
+    return {
+      ...item,
+      device_id: old.device_id,
+      machine_id: old.machine_id,
+      public_key_pem: old.public_key_pem,
+      private_key_pem: old.private_key_pem,
+    };
+  });
+}
+
+/**
  * 提交整池（CAS）：版本 +1、归还闸、用本轮条目重写池内容。
  *
  * 三条语句一个事务：
@@ -715,7 +754,7 @@ export async function commitPool(db, uuid, actor, version, rawItems, revive, at)
       .bind(uuid)
       .all();
     const existingByKey = new Map(oldRows.map((row) => [row.item_key, itemFromRow(row)]));
-    const prepared = reconcileInvalidation(keep, existingByKey);
+    const prepared = reconcileDeviceKeys(reconcileInvalidation(keep, existingByKey), existingByKey);
 
     await tx
       .prepare("UPDATE pool_items SET deleted_at = ? WHERE pool_uuid = ? AND deleted_at IS NULL")

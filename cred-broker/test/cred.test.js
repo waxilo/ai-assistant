@@ -1160,3 +1160,62 @@ test("死票不能顶掉另一张活票（不同 token 且提交自带 invalidat
   assert.equal(r.data.marked, 1);
   assert.equal(r.data.version, 2, "新判死推进版本");
 });
+
+// ── 设备密钥包随池透传 ────────────────────────────────────────────────────────
+
+const deviceKey = (over = {}) => ({
+  device_id: "dev-1",
+  machine_id: "mach-1",
+  public_key_pem: "-----BEGIN PUBLIC KEY-----\nPUB\n-----END PUBLIC KEY-----",
+  private_key_pem: "-----BEGIN PRIVATE KEY-----\nPRIV\n-----END PRIVATE KEY-----",
+  ...over,
+});
+
+test("设备密钥包随建池/抢闸/取件原样往返，写进 MySQL 不丢", async () => {
+  const env = createEnv();
+  const dk = deviceKey();
+  const uuid = await newPool(env, [item("a", dk)]);
+  for (const method of ["GET", "POST"]) {
+    const r = await call(env, method, `/v1/pool/${uuid}${method === "POST" ? "/lease" : ""}`);
+    assert.equal(r.data.items[0].private_key_pem, dk.private_key_pem);
+    assert.equal(r.data.items[0].public_key_pem, dk.public_key_pem);
+    assert.equal(r.data.items[0].device_id, "dev-1");
+    assert.equal(r.data.items[0].machine_id, "mach-1");
+  }
+});
+
+test("老客户端提交没带私钥时继承旧私钥（不洗成空）；新私钥可覆盖旧私钥", async () => {
+  const env = createEnv();
+  const dk = deviceKey();
+  const uuid = await newPool(env, [item("a", dk)]);
+
+  // 老客户端：不带任何 device_* 字段，甚至换了新票，也必须保留设备私钥
+  const l1 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "old-pc" });
+  const put1 = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "old-pc",
+    body: { version: l1.data.version, items: [item("a", { access_token: "at-rotated" })] },
+  });
+  assert.equal(put1.status, 200);
+  let got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, "at-rotated");
+  assert.equal(got.data.items[0].private_key_pem, dk.private_key_pem);
+  assert.equal(got.data.items[0].device_id, "dev-1");
+
+  // 新客户端带了另一套私钥：显式更新生效
+  const dk2 = deviceKey({ device_id: "dev-2", private_key_pem: "PRIV-2" });
+  const l2 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m2" });
+  await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m2",
+    body: { version: l2.data.version, items: [item("a", dk2)] },
+  });
+  got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].private_key_pem, "PRIV-2");
+  assert.equal(got.data.items[0].device_id, "dev-2");
+});
+
+test("私钥为空时四字段整体清空，不保留半截公钥或 device_id", () => {
+  const it = normalizeItem(item("a", { device_id: "dev-9", public_key_pem: "PUB-9", private_key_pem: "" }));
+  assert.equal(it.private_key_pem, "");
+  assert.equal(it.public_key_pem, "");
+  assert.equal(it.device_id, "");
+});
