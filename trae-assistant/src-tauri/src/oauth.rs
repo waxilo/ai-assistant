@@ -41,8 +41,12 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 /// SOLO 精简版消费端 client_id（逆向自 main.js `Fb()`）。
-/// 续签（[`crate::renew`]）也用同一个 client_id —— 服务端按 client 校验。
+/// 续签（[`crate::renew`]）会同时尝试本常量与 [`CLIENT_ID_TRAE`] —— 服务端按 client 校验。
 pub(crate) const CLIENT_ID_SOLO: &str = "en1oxy7wnw8j9n";
+/// TRAE 正式版消费端 client_id。从桌面端 / 其它渠道同步进池的票常签在这个 client 下；
+/// 拿 SOLO 的 client_id 去续它会报 `10101`，且 `Data.__Message.error` 写着
+/// `refresh token is not matched to the client`（外层 Message 只是没插值的模板）。
+pub(crate) const CLIENT_ID_TRAE: &str = "ono9krqynydwx5";
 /// 授权码换 token（**auth-code 与 refresh-token 两种授权共用同一端点**）
 pub(crate) const EXCHANGE_TOKEN_PATH: &str = "/trae/api/v3/oauth/ExchangeToken";
 /// 拉账号信息

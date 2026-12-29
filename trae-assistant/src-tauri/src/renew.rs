@@ -99,7 +99,13 @@ mod code {
     pub const PROOF_REQUIRED: &str = "20405";
     /// refresh token 已失效/非法
     pub const BAD_REFRESH_TOKEN: &str = "20404";
+    /// 参数无效（通用码）：若 `Error.Data` 里说明 `not matched to the client`，
+    /// 真实含义是「这把 refresh token 签给了别的 ClientID」，换 ClientID 还能续，不是票死了。
+    pub const INVALID_PARAM: &str = "10101";
 }
+
+/// 一次续签尝试哪几个 ClientID（与设备身份做笛卡尔积：ClientID × 密钥）。
+pub const CLIENT_IDS: [&str; 2] = [oauth::CLIENT_ID_SOLO, oauth::CLIENT_ID_TRAE];
 
 /// 续签成功时用的是哪条路
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
@@ -365,10 +371,10 @@ pub async fn renew(dir: &Path, account: &mut Account) -> RenewOutcome {
                 source: None,
                 message: if needs_login {
                     format!(
-                        "续签被服务端拒绝（{e}）：本机每一套设备身份（assistant 的 device.json \
-                         加上本机各套桌面端密钥）都被判定不匹配，或那条 refresh token 已失效。\
-                         出路两条：在这个账号还登录着的桌面端 Trae CN 里让它自续一次（本机同步会接住），\
-                         或重新登录一次。"
+                        "续签被服务端拒绝（{e}）：本机所有设备身份与 ClientID 组合（SOLO / TRAE）\
+                         都被判定不匹配，或那条 refresh token 已失效。\
+                         出路两条：在签发这条链的原设备 / 还登录它的桌面端里让它自续一次（本机同步会接住），\
+                         或在本助手重新登录一次（换一条绑定本机密钥的新链）。"
                     )
                 } else {
                     format!("续签失败：{e}")
@@ -480,10 +486,13 @@ pub fn adopt_local_session(dir: &Path, account: &mut Account) -> Option<RenewOut
 
 /// 用 `RefreshToken` 换新 token（`ExchangeToken` + `DeviceProof`）。成功后就地更新账号字段。
 ///
-/// 一次打不定能成：服务端只认**签发那条票的设备身份**，而本机同时可能存在好几套
-/// （每个 Trae CN 安装一把自己的密钥 + assistant 自己的 `device.json`）。所以按
-/// [`candidates`] 的顺序逐个试，只有 `20403`（=「这把钥匙不对」）才继续往下试，
-/// 其余错误直接停 —— 重试同一把钥匙没有意义。
+/// 一次打不定能成：服务端同时校验「签发那条票的 **ClientID**」与「**设备身份**」，
+/// 而本机同时可能存在好几套设备身份（每个 Trae CN 安装一把自己的密钥 + assistant 自己的
+/// `device.json`），票也可能签在两个 ClientID 之一下面。所以按 [`candidates`] 的顺序、
+/// 每把候选身份再遍历 [`CLIENT_IDS`] 逐个试：
+/// - `20403`（`wrong_device`）或 `10101` 且 Data 指名 client 不匹配（`wrong_client`）→
+///   换下一组组合接着试；
+/// - 其余错误（如 `20404` RT 已失效）→ 立刻停手，换钥匙 / 换 ClientID 没有意义。
 async fn exchange_by_refresh_token(
     dir: &Path,
     account: &mut Account,
@@ -491,19 +500,27 @@ async fn exchange_by_refresh_token(
 ) -> Result<(), RenewError> {
     let host = crate::API_HOST;
     let mut mismatch: Option<RenewError> = None;
+    let mut client_mismatch: Option<RenewError> = None;
     for c in candidates(dir, account) {
-        match exchange_once(&host, account, refresh_token, &c).await {
-            Ok(()) => {
-                // 记住这把真的签动了：下次直接是它（`adopt_local_session` 之后可能被覆盖回
-                // `telemetry.devDeviceId`，所以覆盖不到也只是多试一轮，不影响正确性）
-                account.device_id = Some(c.device_id.clone());
-                return Ok(());
+        for client_id in CLIENT_IDS {
+            match exchange_once(&host, client_id, account, refresh_token, &c).await {
+                Ok(()) => {
+                    // 记住这把真的签动了：下次直接是它（`adopt_local_session` 之后可能被覆盖回
+                    // `telemetry.devDeviceId`，所以覆盖不到也只是多试一轮，不影响正确性）
+                    account.device_id = Some(c.device_id.clone());
+                    return Ok(());
+                }
+                Err(e) if e.wrong_device => mismatch = mismatch.or(Some(e)),
+                Err(e) if e.wrong_client => client_mismatch = client_mismatch.or(Some(e)),
+                Err(e) => return Err(e),
             }
-            Err(e) if e.wrong_device => mismatch = mismatch.or(Some(e)),
-            Err(e) => return Err(e),
         }
     }
-    Err(mismatch.unwrap_or_else(|| RenewError::other("本机没有任何可用的设备身份".into())))
+    // 设备不匹配（20403，needs_login=true）优先于纯 client 不匹配报出：它才是
+    // 「本机所有身份 + 所有 ClientID 都试遍了仍签不动」的准确结论，冷却 6 小时而不是每 30 分钟重试。
+    Err(mismatch
+        .or(client_mismatch)
+        .unwrap_or_else(|| RenewError::other("本机没有任何可用的设备身份".into())))
 }
 
 /// 一套候选的设备身份：`DeviceInfo` 的 `DeviceID` / `MachineID` / `DevicePublicKey` + 签 `DeviceProof` 的私钥。
@@ -514,7 +531,95 @@ struct Candidate {
     private_key_pem: String,
 }
 
-/// 候选设备身份，**优先桌面端**（现网绝大多数票是桌面端签的，assistant 自己那把排最后）。
+/// 池条目随票携带的设备密钥包：有了它，续签私钥不在本机也能由别的机器代续签。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeyBundle {
+    pub device_id: String,
+    pub machine_id: String,
+    pub public_key_pem: String,
+    pub private_key_pem: String,
+}
+
+fn pool_keys_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("pool_keys.json")
+}
+
+fn load_pool_keys(dir: &Path) -> std::collections::BTreeMap<String, KeyBundle> {
+    std::fs::read_to_string(pool_keys_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 把池条目中非空的密钥包存到本地缓存（0600 原子写），供后续续签候选使用。
+///
+/// 同时按池 `key` 与 JWT `uid` 两份索引存：手机号打码/改名导致 `item_key` 变化时也能命中。
+pub(crate) fn remember_pool_keys(dir: &Path, items: &[crate::broker::PoolItem]) {
+    let mut map = load_pool_keys(dir);
+    let mut changed = false;
+    for it in items {
+        let private_key = it.private_key_pem.as_deref().map(str::trim).unwrap_or("");
+        if private_key.is_empty() || it.deleted_at.is_some() {
+            continue;
+        }
+        let b = KeyBundle {
+            device_id: it.device_id.clone().unwrap_or_default(),
+            machine_id: it.machine_id.clone().unwrap_or_default(),
+            public_key_pem: it.public_key_pem.clone().unwrap_or_default(),
+            private_key_pem: it.private_key_pem.clone().unwrap_or_default(),
+        };
+        let k = format!("key:{}", it.key.trim());
+        if map.get(&k) != Some(&b) {
+            map.insert(k, b.clone());
+            changed = true;
+        }
+        if let Some(uid) = crate::token::user_id(&it.access_token) {
+            let ku = format!("uid:{uid}");
+            if map.get(&ku) != Some(&b) {
+                map.insert(ku, b.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(body) = serde_json::to_string_pretty(&map) {
+            if let Err(e) = crate::accounts::write_atomic(&pool_keys_path(dir), &body) {
+                crate::journal::append(dir, "pool_keys", &format!("池设备密钥缓存落盘失败：{e}"));
+            }
+        }
+    }
+}
+
+fn pool_key_for_account(dir: &Path, account: &Account) -> Option<KeyBundle> {
+    let map = load_pool_keys(dir);
+    let by_key = format!("key:{}", crate::broker::item_key_of(account));
+    if let Some(b) = map.get(&by_key) {
+        return Some(b.clone());
+    }
+    let uid = account
+        .user_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::token::user_id(&account.token))?;
+    map.get(&format!("uid:{uid}")).cloned()
+}
+
+/// 本机能为这条账号提供的设备私钥：必须与账号当前链记录的 `device_id` 对得上，
+/// 匹配不上就不上传（避免拿一把不相干的钥匙盖掉池里正确的私钥）。
+pub(crate) fn local_key_bundle_for(dir: &Path, account: &Account) -> Option<KeyBundle> {
+    let did = account.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    candidates(dir, account)
+        .into_iter()
+        .find(|c| c.device_id == did)
+        .map(|c| KeyBundle {
+            device_id: c.device_id,
+            machine_id: c.machine_id,
+            public_key_pem: c.public_key_pem,
+            private_key_pem: c.private_key_pem,
+        })
+}
+
+/// 候选设备身份：池共享密钥排最前（池链自带的那把），其次本机桌面端，assistant 自己的 `device.json` 排最后。
 fn candidates(dir: &Path, account: &Account) -> Vec<Candidate> {
     let uid = account
         .user_id
@@ -550,6 +655,25 @@ fn candidates(dir: &Path, account: &Account) -> Vec<Candidate> {
         private_key_pem: dev.private_key_pem.clone(),
     });
 
+    if let Some(pk) = pool_key_for_account(dir, account) {
+        if !pk.device_id.trim().is_empty() && !pk.private_key_pem.trim().is_empty() {
+            let machine_id = if pk.machine_id.trim().is_empty() {
+                fallback_machine.clone()
+            } else {
+                pk.machine_id
+            };
+            out.insert(
+                0,
+                Candidate {
+                    device_id: pk.device_id,
+                    machine_id,
+                    public_key_pem: pk.public_key_pem,
+                    private_key_pem: pk.private_key_pem,
+                },
+            );
+        }
+    }
+
     out.retain(|c| !c.device_id.trim().is_empty() && !c.private_key_pem.trim().is_empty());
     for i in (1..out.len()).rev() {
         if out[..i]
@@ -562,9 +686,10 @@ fn candidates(dir: &Path, account: &Account) -> Vec<Candidate> {
     out
 }
 
-/// 用一套身份打一次 `ExchangeToken`。
+/// 用一套身份 + 指定 ClientID 打一次 `ExchangeToken`。
 async fn exchange_once(
     host: &str,
+    client_id: &str,
     account: &mut Account,
     refresh_token: &str,
     c: &Candidate,
@@ -573,15 +698,13 @@ async fn exchange_once(
     let ts = chrono::Utc::now().timestamp();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     // 官方 bTe()：`[method, path, clientId, token, ts, nonce].join(" ")`
-    let message = format!(
-        "POST {path} {} {refresh_token} {ts} {nonce}",
-        oauth::CLIENT_ID_SOLO
-    );
+    // clientId 必须与请求体 `ClientID` 一致，否则签名的就是另一个 client 的串。
+    let message = format!("POST {path} {client_id} {refresh_token} {ts} {nonce}");
     let signature = devicekey::sign_der_base64(&c.private_key_pem, message.as_bytes())
         .map_err(RenewError::other)?;
 
     let body = serde_json::json!({
-        "ClientID": oauth::CLIENT_ID_SOLO,
+        "ClientID": client_id,
         "ClientSecret": "",
         "RefreshToken": refresh_token,
         "DeviceInfo": {
@@ -624,7 +747,7 @@ async fn exchange_once(
     {
         let code = err.get("Code").and_then(Value::as_str).unwrap_or("");
         let msg = err.get("Message").and_then(Value::as_str).unwrap_or("");
-        return Err(RenewError::server(code, msg));
+        return Err(RenewError::server(code, msg, err.get("Data")));
     }
 
     let result = v.get("Result").ok_or_else(|| {
@@ -648,26 +771,71 @@ async fn exchange_once(
 }
 
 /// 续签错误。`needs_login` 表示「必须重新登录」而不是「临时失败」；
-/// `wrong_device` 只表示「这把钥匙不对」，换下一把候选接着试。
+/// `wrong_device` 表示「这把钥匙不对」，`wrong_client` 表示「ClientID 与票不符」——
+/// 两者都只该换下组合继续试，不该当作最终失败或拿去续别的池子。
 #[derive(Debug)]
 struct RenewError {
     text: String,
     needs_login: bool,
     wrong_device: bool,
+    wrong_client: bool,
 }
 
 impl RenewError {
     fn other(text: String) -> RenewError {
-        RenewError { text, needs_login: false, wrong_device: false }
-    }
-    fn server(code: &str, msg: &str) -> RenewError {
         RenewError {
-            text: format!("code={code} {msg}"),
+            text,
+            needs_login: false,
+            wrong_device: false,
+            wrong_client: false,
+        }
+    }
+
+    /// 服务端 `ResponseMetadata.Error` 转错误对象。
+    ///
+    /// ⚠️ `Message` 可能是**没插值的 i18n 模板**（实测 `10101` 返回 `无效参数：{__Message.field}.`），
+    /// 真正的错误原因藏在 `Data` 里（如 `Data.__Message.error` = `"refresh token is not matched to the client"`）。
+    /// 不把 `Data` 挖出来，用户看到的永远是一句看不懂的 `{__Message.field}`。
+    fn server(code: &str, msg: &str, data: Option<&Value>) -> RenewError {
+        let detail = data
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.get("__Message.error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let mut vals: Vec<&str> = m
+                            .values()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        vals.sort_unstable();
+                        vals.first().copied().unwrap_or("").to_string()
+                    })
+            })
+            .unwrap_or_default();
+
+        let text = if detail.is_empty() {
+            format!("code={code} {msg}")
+        } else if msg.contains('{') || msg.trim().is_empty() {
+            format!("code={code} {detail}")
+        } else if msg.contains(&detail) {
+            format!("code={code} {msg}")
+        } else {
+            format!("code={code} {msg}（{detail}）")
+        };
+
+        let wrong_client = code == code::INVALID_PARAM && detail.contains("not matched to the client");
+        RenewError {
+            text,
             needs_login: matches!(
                 code,
                 code::DEVICE_MISMATCH | code::PROOF_REQUIRED | code::BAD_REFRESH_TOKEN
             ),
             wrong_device: code == code::DEVICE_MISMATCH,
+            wrong_client,
         }
     }
 }
@@ -1089,22 +1257,42 @@ mod tests {
         assert!(renew_due(&c, exp_ms - 25 * 3600 * 1000));
     }
 
-    /// 只有 `20403` 是「这把钥匙不对」→ 换下一把候选接着试；`20404`（refresh token 已失效）
-    /// 换钥匙没有意义，必须立刻停手，别对同一条死链连打三枪。
+    /// `20403`（钥匙不对）与 `10101` 且 Data 指名 client 不匹配才换下一组候选接着试；
+    /// `20404`（refresh token 已失效）换钥匙/换 ClientID 都没有意义，必须立刻停手。
     #[test]
-    fn only_device_mismatch_moves_to_the_next_identity() {
-        assert!(RenewError::server(code::DEVICE_MISMATCH, "Token device not match.").wrong_device);
-        assert!(!RenewError::server(code::BAD_REFRESH_TOKEN, "invalid").wrong_device);
-        assert!(!RenewError::server(code::PROOF_REQUIRED, "required").wrong_device);
+    fn only_mismatch_errors_move_to_the_next_combination() {
+        let e = RenewError::server(code::DEVICE_MISMATCH, "Token device not match.", None);
+        assert!(e.wrong_device && !e.wrong_client && e.needs_login);
+
+        let data = serde_json::json!({ "__Message.error": "refresh token is not matched to the client" });
+        let c = RenewError::server(code::INVALID_PARAM, "无效参数：{__Message.field}.", Some(&data));
+        assert!(c.wrong_client && !c.wrong_device, "client 不匹配必须继续试下一组组合");
+        assert!(!c.needs_login, "client 不匹配不等于 refresh token 失效");
+        assert!(
+            c.text.contains("refresh token is not matched to the client") && !c.text.contains("{__Message"),
+            "报错必须带上 Data 里的真实原因，而不是未插值模板：{}",
+            c.text
+        );
+
+        // 普通 10101（不是 client 不匹配）不当作组合不匹配，也不误标需重登
+        let generic = RenewError::server(code::INVALID_PARAM, "无效参数：RefreshToken", None);
+        assert!(!generic.wrong_client && !generic.wrong_device && !generic.needs_login);
+
+        assert!(!RenewError::server(code::BAD_REFRESH_TOKEN, "invalid", None).wrong_device);
+        assert!(!RenewError::server(code::PROOF_REQUIRED, "required", None).wrong_device);
         assert!(!RenewError::other("请求失败".into()).wrong_device);
         for c in [
             code::DEVICE_MISMATCH,
             code::BAD_REFRESH_TOKEN,
             code::PROOF_REQUIRED,
         ] {
-            assert!(RenewError::server(c, "").needs_login, "{c} 该报成需重登");
+            assert!(RenewError::server(c, "", None).needs_login, "{c} 该报成需重登");
         }
-        assert!(!RenewError::server("500", "busy").needs_login);
+        assert!(!RenewError::server("500", "busy", None).needs_login);
+
+        // 两个官方 ClientID 都参与候选组合，且互不重复
+        assert_eq!(CLIENT_IDS.len(), 2);
+        assert_ne!(CLIENT_IDS[0], CLIENT_IDS[1]);
     }
 
     /// 候选身份必须去重、不能有空钥匙，且本机兜底那套（`device.json`）排最后 ——
@@ -1130,6 +1318,52 @@ mod tests {
         }
         let own = devicekey::load_or_create(&dir, None, None);
         assert_eq!(list.last().unwrap().device_id, own.device_id);
+    }
+
+    /// 池下发的密钥包写入本地缓存后进入续签候选（且排第一）；本地私钥按 `device_id` 精确匹配导出。
+    #[test]
+    fn pool_device_keys_are_cached_and_used_as_candidates() {
+        let dir = std::env::temp_dir().join("twa_pool_device_keys_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("pool_keys.json"));
+        let own = devicekey::load_or_create(&dir, None, None);
+        let mut a = acc(&jwt(1_000, 2_000), None);
+        a.device_id = Some(own.device_id.clone());
+        let local_b = local_key_bundle_for(&dir, &a).expect("本机 device.json 应能按 device_id 匹配");
+        assert_eq!(local_b.private_key_pem, own.private_key_pem);
+
+        let mut item = crate::broker::PoolItem {
+            key: crate::broker::item_key_of(&a),
+            private_key_pem: Some("POOL-PRIVATE-KEY".into()),
+            public_key_pem: Some("POOL-PUBLIC-KEY".into()),
+            device_id: Some("pool-device-1".into()),
+            machine_id: Some("pool-machine-1".into()),
+            ..crate::broker::PoolItem::default()
+        };
+        remember_pool_keys(&dir, std::slice::from_ref(&item));
+        let list = candidates(&dir, &a);
+        assert_eq!(
+            list.first().map(|c| c.device_id.as_str()),
+            Some("pool-device-1")
+        );
+        assert_eq!(
+            list.first().map(|c| c.private_key_pem.as_str()),
+            Some("POOL-PRIVATE-KEY")
+        );
+
+        // 空私钥条目不会清掉已有缓存
+        item.private_key_pem = Some("".into());
+        remember_pool_keys(&dir, std::slice::from_ref(&item));
+        assert_eq!(
+            pool_key_for_account(&dir, &a).map(|b| b.private_key_pem),
+            Some("POOL-PRIVATE-KEY".into())
+        );
+
+        // device_id 对不上任何候选时不上传（返回 None）
+        let mut unknown = a.clone();
+        unknown.device_id = Some("unknown-device".into());
+        assert!(local_key_bundle_for(&dir, &unknown).is_none());
+        let _ = std::fs::remove_file(dir.join("pool_keys.json"));
     }
 
     /// 只列「本机有哪几套设备身份、按什么顺序试」，**不打任何网络请求**、不打印私钥。

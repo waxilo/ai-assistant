@@ -1147,6 +1147,11 @@ pub struct PoolItem {
     /// 这张云端 token 被任一客户端用出 HTTP 401 的时刻（毫秒）。非空 = 不可用：
     /// 本机不再采纳它；同一张票的提交不能洗白标记，token 不同的新凭证可以覆盖。
     pub invalidated_at: Option<i64>,
+    /// 签发这条链的设备密钥包（随池共享给其它机器代续签；服务端对缺省提交会继承旧值）。
+    pub device_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub public_key_pem: Option<String>,
+    pub private_key_pem: Option<String>,
     /// 逻辑删除时间（服务端墓碑）。`items` 里不会出现；只在响应顶层的 `deleted` 里出现。
     pub deleted_at: Option<i64>,
 }
@@ -1177,7 +1182,44 @@ pub fn to_item(account: &Account) -> PoolItem {
         rt_expires_at: account.refresh_expires_at,
         updated_at: Some(chrono::Utc::now().timestamp_millis()),
         invalidated_at: account.invalidated_at,
+        device_id: None,
+        machine_id: None,
+        public_key_pem: None,
+        private_key_pem: None,
         deleted_at: None,
+    }
+}
+
+/// 提交整池前给条目配上设备私钥（池条目外发最后一站统一注入，覆盖所有本地回写入口）。
+///
+/// 优先级：① 本机账号当前链匹配到的私钥；② 本轮从池里拿到的原私钥（本机不是该账号主设备时保留）。
+/// 两者都没有就保持 `None` —— 服务端还有一层「缺省继承旧私钥」兜底，绝不把池里的私钥洗成空。
+fn attach_device_keys(dir: &Path, accounts: &[Account], live: &[PoolItem], pool: &mut [PoolItem]) {
+    for item in pool.iter_mut() {
+        let local = accounts
+            .iter()
+            .find(|a| item_key_of(a) == item.key || same_subject(&a.token, &item.access_token));
+        let bundle = local
+            .and_then(|a| crate::renew::local_key_bundle_for(dir, a))
+            .or_else(|| {
+                let l = live.iter().find(|l| l.key.trim() == item.key.trim())?;
+                let pk = l.private_key_pem.as_deref().map(str::trim).unwrap_or("");
+                if pk.is_empty() {
+                    return None;
+                }
+                Some(crate::renew::KeyBundle {
+                    device_id: l.device_id.clone().unwrap_or_default(),
+                    machine_id: l.machine_id.clone().unwrap_or_default(),
+                    public_key_pem: l.public_key_pem.clone().unwrap_or_default(),
+                    private_key_pem: l.private_key_pem.clone().unwrap_or_default(),
+                })
+            });
+        if let Some(b) = bundle {
+            item.device_id = Some(b.device_id);
+            item.machine_id = Some(b.machine_id);
+            item.public_key_pem = Some(b.public_key_pem);
+            item.private_key_pem = Some(b.private_key_pem);
+        }
     }
 }
 
@@ -2517,6 +2559,8 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         .filter(|i| !pending.contains(i.key.trim()))
         .cloned()
         .collect();
+    // 池里带下来的设备私钥先落本地缓存（pool_keys.json），后面续签 candidates 会优先带上它
+    crate::renew::remember_pool_keys(dir, &live_items);
     let mut pruned_names =
         prune_cloud_deleted(&mut accounts, &cloud, &lease.deleted, &live_items, &reviving);
     pruned_names.extend(prune_cloud_gone(
@@ -2725,6 +2769,8 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
         }
     }
 
+    attach_device_keys(dir, &accounts, &live_items, &mut pool);
+
     // 提交整池：CAS 由服务端做（`version = ? AND lease_owner = ?`），新版本号就在响应里。
     // **不要再补一次 GET 去问版本** —— 那是热路径上白打的一趟接口。
     // `revive` 只带本轮显式恢复的 key：服务端对墓碑是「不点名不复活」。
@@ -2851,6 +2897,7 @@ mod tests {
             updated_at: Some(1),
             invalidated_at: None,
             deleted_at: None,
+            ..PoolItem::default()
         }
     }
 
