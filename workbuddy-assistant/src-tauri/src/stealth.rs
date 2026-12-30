@@ -509,9 +509,33 @@ pub fn stealth_status(app: tauri::AppHandle) -> Result<StealthStatus, String> {
     Ok(status(&home_dir()?, &dir))
 }
 
-/// 接管事件流（新的在前）：开启 / 关闭 / 开始使用账号 / 重启 / 错误。
-/// `proxy_request` 是网络救急判定「端点确实被用过」的内部证据，账号/会话信息
-/// 已由「开始使用账号」事件承载，展示层过滤掉避免重复刷屏。
+/// 对客事件白名单：**只有用户关心的事件才进界面**（接管页「接管动态」与
+/// 「日志管理 → 接管」共用本函数，不在两处各维护一份过滤清单）。
+///
+/// 为什么用白名单而非黑名单：后端为了排障会往磁盘日志里写配置/补丁刷新
+/// （`patch` / `mirror`）、请求流水（`proxy_request`）和底层连接现象
+/// （`proxy_bad_request` / `proxy_upstream_status` 等）——黑名单永远追不上
+/// 新加的技术事件，漏一个就刷屏到用户面前。反过来，**新内部事件默认不上界面**。
+///
+/// 用户关心的事件 = 用户动作（开启/关闭/重启）+ 扣费事实（谁在用、限流怎么切）
+/// + 需要知情的硬异常（请求失败、流中断、凭证被上游判死）。这些事件的标签与
+/// 前端 `TakeoverPage.tsx` 的 `eventKind` 一一对应。
+pub fn is_user_event(event: &str) -> bool {
+    matches!(
+        event,
+        "install"
+            | "uninstall"
+            | "restart_workbuddy"
+            | "route_start"
+            | "failover"
+            | "proxy_auth_rejected"
+            | "proxy_upstream_error"
+            | "proxy_stream_error"
+    )
+}
+
+/// 接管事件流（新的在前）：只含 [`is_user_event`] 放行的事件。
+/// 磁盘上的 `takeover-journal.jsonl` 仍保留全部内部证据，供导出诊断/排障使用。
 #[tauri::command]
 pub fn takeover_events(app: tauri::AppHandle) -> Vec<JournalEvent> {
     let Ok(dir) = crate::commands::try_data_dir(&app) else {
@@ -519,7 +543,7 @@ pub fn takeover_events(app: tauri::AppHandle) -> Vec<JournalEvent> {
     };
     let all = journal_read(&dir)
         .into_iter()
-        .filter(|e| e.event != "proxy_request")
+        .filter(|e| is_user_event(&e.event))
         .collect::<Vec<_>>();
     let merged = merge_install_restart(all);
     let mut out = merged;
@@ -742,6 +766,34 @@ mod tests {
         assert!(events[0].detail.contains("8787"));
 
         let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn user_event_whitelist_keeps_only_user_facing_facts() {
+        for keep in [
+            "install",
+            "uninstall",
+            "restart_workbuddy",
+            "route_start",
+            "failover",
+            "proxy_auth_rejected",
+            "proxy_upstream_error",
+            "proxy_stream_error",
+        ] {
+            assert!(is_user_event(keep), "用户关心的事件必须放行：{keep}");
+        }
+        for drop in [
+            "patch",
+            "mirror",
+            "proxy_request",
+            "proxy_upstream_status",
+            "proxy_bad_request",
+            "proxy_head_stalled",
+            "proxy_conn_setup_failed",
+            "some_future_internal_event",
+        ] {
+            assert!(!is_user_event(drop), "内部技术事件不该进界面：{drop}");
+        }
     }
 
     #[test]

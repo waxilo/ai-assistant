@@ -476,7 +476,7 @@ pub(crate) fn restore_client_patch(dir: &std::path::Path) -> usize {
     if n > 0 {
         crate::stealth::journal_append(
             dir,
-            "uninstall",
+            "patch",
             &format!("客户端地址解析层已还原 {n} 个版本（对话恢复直连）"),
         );
     }

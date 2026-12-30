@@ -136,32 +136,27 @@ pub fn clear(dir: &Path) {
     let _ = std::fs::remove_file(log_path(dir));
 }
 
-/// 内部证据事件，不进统一日志：每个代理请求都写一条，会把 500 条的日志流
-/// 整个刷成请求流水。接管页已按同一理由过滤它（`stealth::takeover_events`）。
-const JOURNAL_INTERNAL: &[&str] = &["proxy_request"];
-
-/// journal 事件 → `(类别, 是否成功)`。
+/// journal 事件 → `(类别, 是否成功)`（只对 [`crate::stealth::is_user_event`] 放行的事件调用）。
 ///
 /// 只把**硬失败**标成 false；`failover`（限流无感切换）是「有结论」而不是「坏了」，
 /// 仍按完成算，免得「报错」筛选被它常年占满。
 fn classify_journal(event: &str) -> (&'static str, bool) {
     match event {
-        "proxy_conn_setup_failed" | "proxy_bad_request" | "proxy_head_stalled"
-        | "proxy_upstream_error" | "proxy_upstream_status" | "proxy_stream_error" => {
+        "proxy_upstream_error" | "proxy_stream_error" | "proxy_auth_rejected" => {
             (CAT_TAKEOVER, false)
         }
         _ => (CAT_TAKEOVER, true),
     }
 }
 
-/// 界面用的**统一日志流**：应用日志 + 接管动态，按时间倒序。
+/// 界面用的**统一日志流**：应用日志 + 用户关心的接管事件，按时间倒序。
 ///
-/// 接管动态是用户能对账的事实（谁用了哪个账号、限流切没切），和签到 / 续签一样
-/// 应该出现在「日志管理」里，而不是只能切到接管页看。
+/// 接管事件与「接管页 → 接管动态」共用 [`crate::stealth::is_user_event`] 白名单：
+/// 配置刷新、补丁还原、请求流水等内部证据只留在磁盘日志里供排障，不进本列表。
 pub fn unified(dir: &Path) -> Vec<LogEntry> {
     let mut all = entries(dir);
     for e in crate::stealth::journal_read(dir) {
-        if JOURNAL_INTERNAL.contains(&e.event.as_str()) {
+        if !crate::stealth::is_user_event(&e.event) {
             continue;
         }
         let (category, success) = classify_journal(&e.event);
@@ -242,22 +237,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 接管动态要并进统一日志，内部证据事件不并。
+    /// 接管动态只把用户关心的事件并进统一日志；配置刷新/补丁等内部细节仍留磁盘，但不进列表。
     #[test]
     fn unified_merges_journal_and_skips_internal_events() {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = tmp("wba_logs_unified_test");
         push(&dir, CAT_CHECKIN, "小号", true, "签到：success");
         crate::stealth::journal_append(&dir, "install", "接管已开启");
-        crate::stealth::journal_append(&dir, "proxy_conn_setup_failed", "连不上上游");
+        crate::stealth::journal_append(&dir, "proxy_upstream_error", "连不上上游");
         crate::stealth::journal_append(&dir, "failover", "限流已切换备用账号");
         crate::stealth::journal_append(&dir, "proxy_request", "t1-i1");
+        crate::stealth::journal_append(&dir, "patch", "官方 product 配置刷回，已即时接管");
+        crate::stealth::journal_append(&dir, "mirror", "配置层已接管：镜像已就位");
 
         let all = unified(&dir);
-        assert_eq!(all.len(), 4, "1 条应用日志 + 3 条接管动态，内部证据不并");
+        assert_eq!(all.len(), 4, "1 条应用日志 + 3 条对客接管事件，内部证据不并");
         assert!(all.iter().any(|e| e.category == CAT_TAKEOVER && e.success));
         assert!(all.iter().any(|e| e.category == CAT_TAKEOVER && !e.success));
         assert!(!all.iter().any(|e| e.message == "t1-i1"));
+        assert!(!all.iter().any(|e| e.message.contains("配置")));
+        // 磁盘原始日志仍完整保留，排障证据不丢
+        assert_eq!(crate::stealth::journal_read(&dir).len(), 6);
         // 最新在前
         assert!(all.windows(2).all(|w| w[0].at_ms >= w[1].at_ms));
         let _ = std::fs::remove_dir_all(&dir);
@@ -270,6 +270,7 @@ mod tests {
         assert_eq!(classify_journal("route_start"), (CAT_TAKEOVER, true));
         assert_eq!(classify_journal("proxy_upstream_error"), (CAT_TAKEOVER, false));
         assert_eq!(classify_journal("proxy_stream_error"), (CAT_TAKEOVER, false));
+        assert_eq!(classify_journal("proxy_auth_rejected"), (CAT_TAKEOVER, false));
     }
 
     #[test]

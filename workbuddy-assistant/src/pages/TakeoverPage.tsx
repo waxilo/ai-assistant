@@ -55,12 +55,9 @@ function eventKind(e: JournalEvent): {
       return { label: "重启 WorkBuddy", cls: "restart" };
     case "proxy_upstream_error":
     case "proxy_stream_error":
-    case "proxy_conn_setup_failed":
-    case "proxy_bad_request":
       return { label: "代理错误", cls: "err" };
-    // 客户端连上后迟迟不发请求头（此前会被误判成 400，现改为 408 + 本事件）
-    case "proxy_head_stalled":
-      return { label: "请求卡住", cls: "err" };
+    case "proxy_auth_rejected":
+      return { label: "凭证失效", cls: "err" };
     default:
       return { label: "事件", cls: "restart" };
   }
