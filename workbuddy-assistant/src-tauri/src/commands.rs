@@ -75,6 +75,8 @@ pub(crate) fn emit_credits(app: &AppHandle) {
 
 #[tauri::command]
 pub fn list_accounts(app: AppHandle) -> Result<Vec<accounts::AccountView>, String> {
+    // 后台单飞补查缺失 / 过期的 token 绑定设备（不阻塞列表返回；查完发事件推给界面）
+    crate::device::refresh_stale(&app);
     // 积分读数从**唯一的内存台账**（`ledger::Store`）配上：账户管理与简报同源
     Ok(accounts::load_account_views(&data_dir(&app)))
 }
@@ -151,10 +153,15 @@ pub(crate) async fn refresh_account_in_place(
     let r = match refresh::refresh(&host, &account.token, &rt).await {
         Ok(r) => r,
         Err(e) => {
-            // 同上：死链才退避（随账号落盘）；临时失败不冷，下一轮重试
+            // 死链退避（随账号落盘）；临时失败交给整池同步设短退避，不在此冷 6 小时。
             if e.dead {
-                account.renew_blocked_until =
-                    Some(chrono::Utc::now().timestamp_millis() + refresh::DEAD_RENEW_BLOCK_MS);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                account.renew_blocked_until = Some(now_ms + refresh::DEAD_RENEW_BLOCK_MS);
+                // 官方亲口判了这条 refresh 链死刑（invalid_grant / revoked）：
+                // 会话已在服务端吊销，把本地死标一并打上，避免反代继续选中这张票。
+                if account.invalidated_at.is_none() {
+                    account.invalidated_at = Some(now_ms);
+                }
             }
             return Err(e);
         }
@@ -180,11 +187,11 @@ pub(crate) async fn refresh_account_in_place(
 
 /// 阈值内自动续签。返回值 `Ok(true)` = **账号字段有更新，调用方需要落盘**。
 ///
-/// 绑了凭证池时**恒为「没动」**：整池的续签统一由 [`sync_pool_if_bound`] 拿着闸做。
-/// 这里若退回本地续签，几台机器会同时打官方接口、各自换一条新链 ——
-/// 「谁先签谁把别人踢下线」正是这么来的，所以这条分岔不能省。
+/// 绑了凭证池且**这条账号已在池里托管**时恒为「没动」：池内账号统一由池的续签设备
+/// 在 `broker::sync` 里续签。但**本机独有的账号**（不在池里的）不能跟着陪葬 ——
+/// 否则非续签设备上的本机独有账号会永远没人续、悄悄到期。
 pub(crate) async fn ensure_fresh_token(account: &mut Account) -> Result<bool, refresh::RefreshError> {
-    if crate::broker::bound() {
+    if crate::broker::bound() && crate::broker::is_pool_managed(account) {
         return Ok(false);
     }
     if account.refresh_token.is_none() {
@@ -287,8 +294,10 @@ pub async fn auto_refresh_all(app: &AppHandle) -> Result<AutoRefreshReport, Stri
             }
             Ok(false) => {}
             Err(e) => {
-                // 走到这里说明请求已经发出去了（只是失败），流量一样算数
+                // 走到这里说明请求已经发出去了（只是失败），流量一样算数；
+                // 死链已就地打 `invalidated_at` 与退避，也要落盘持久化。
                 sent = true;
+                changed = true;
                 let line = format!("{}：{}", acct.name, e.text);
                 if e.dead {
                     dead.push(line);
@@ -332,10 +341,6 @@ pub struct ImportItem {
 pub struct ImportReport {
     pub added: usize,
     pub updated: usize,
-    /// 要显式复活云端墓碑的 key（新加的账号 / 换了更新票的账号）。
-    /// 服务端对墓碑是「不点名不复活」，所以这两类要在下一轮同步里点名。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revive: Vec<String>,
 }
 
 /// 批量导入账号：已存在的账号**合并补全**而不是跳过。
@@ -345,7 +350,8 @@ pub struct ImportReport {
 /// （本机登录文件 / 授权响应是权威来源），没给的字段则保留本地那份；昵称仅在原名为空时补。
 /// 这样早期导入、缺续签字段的账号重新导入一次即可获得自动续签能力，也不会产生重复条目。
 ///
-/// 绑了凭证池时还会**当场把这一批推上云**（见下方 `broker::sync` 那段）。
+/// 绑了凭证池时会把新增/更新的账号并入云端池（见下方 `broker::sync` 那段），
+/// 但**绝不复活云端「已删除」里的墓碑、也绝不撤云端弹窗的待删除** —— 那是云端页的专属权力。
 #[tauri::command]
 pub async fn import_accounts(
     app: AppHandle,
@@ -356,23 +362,10 @@ pub async fn import_accounts(
     let report = merge_import(&mut accounts, items);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
 
-    // 绑了池：新增 / 改动的账号**立刻**推上云，不等下一次签到或接管路由。
-    // 这里必须 `force` —— 常规路径有两分钟节流，而导入是用户看得见的动作，
-    // 卡在节流窗口里会让「刚加的账号没上去」看起来像丢了。
-    // 推不动（闸在别的机器手里 / 管家不可达）**不算导入失败**：整池同步每次提交的
-    // 都是「云端 ∪ 本机」，下一次同步照样会把它带上，所以这里只吞掉错误、不改结果。
+    // 绑了池：新增 / 更新的可用账号并入云端池（保留「主列表新增自动上传」），不等下一次签到。
+    // 这里 `force` 绕过两分钟节流；撞云端墓碑的条目会被 `lease_tomb_blocked` 拦住回传，
+    // 且本函数**不碰 `reviving_ids` / `deleted_keys`** —— 主列表导入绝不复活云端墓碑或撤回云端待删。
     if broker::bound() {
-        // 新增 / 换了更新票的账号：如果云端还留着它的墓碑（删掉后重新登录），
-        // 得点名复活 —— 服务端已经不认「出现即复活」那一套了。
-        for key in &report.revive {
-            if let Some(a) = accounts
-                .iter()
-                .find(|a| broker::item_key_of(a).trim() == key.trim())
-            {
-                broker::note_reviving(&a.id);
-                broker::cancel_pending_deletion(key);
-            }
-        }
         let _ = broker::sync(&dir, true).await;
     }
     Ok(report)
@@ -382,7 +375,6 @@ pub async fn import_accounts(
 pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) -> ImportReport {
     let mut added = 0;
     let mut updated = 0;
-    let mut revive: Vec<String> = Vec::new();
     for it in items {
         let token = it.token.trim().to_string();
         if token.is_empty() {
@@ -445,14 +437,9 @@ pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) 
                 // 导入 = 重新同步：丢弃本地缓存的签到结果，避免陈旧的「今天失败」记录
                 // 在状态列直接显示「签到失败」（真实状态由导入后的 refreshAll 以服务端为准重写）
                 a.last = None;
-                // 换了**更新的票**才可能是「重新登录」：这条 key 如果撞上云端墓碑，
-                // 下一轮同步要显式复活它。原样导入旧快照不点名，免得又把别处删的账号带回来。
-                let newer = matches!((incoming_iat, existing_iat), (Some(i), Some(e)) if i > e);
-                if newer {
-                    // 撞上墓碑先对齐身份：打码手机号换回完整号码，revive 点名**墓碑的 key**。
-                    // 点本机打码 key 云端只会另起一行，墓碑还留在已删除里 ——
-                    // 同一个账号在有效账号和已删除里同时出现。
-                    revive.push(broker::with_tombstone_identity(a));
+                // 只在本机对齐打码手机号/昵称（用同身份墓碑的全号补全），不触发云端墓碑复活。
+                if incoming_iat.is_some() {
+                    broker::align_local_identity_with_tombstone(a);
                 }
                 updated += 1;
             }
@@ -486,9 +473,8 @@ pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) 
                     invalidated_at: None,
                     renew_blocked_until: None,
                 };
-                // 用户主动新加的账号：如果云端还留着它的墓碑（删掉后重新登录），先对齐
-                // 墓碑身份再点名复活（说明见上面 updated 分支）
-                revive.push(broker::with_tombstone_identity(&mut fresh));
+                // 只在本机对齐打码手机号（不复活云端墓碑）
+                broker::align_local_identity_with_tombstone(&mut fresh);
                 accounts.push(fresh);
                 added += 1;
             }
@@ -497,7 +483,6 @@ pub(crate) fn merge_import(accounts: &mut Vec<Account>, items: Vec<ImportItem>) 
     ImportReport {
         added,
         updated,
-        revive,
     }
 }
 
@@ -648,15 +633,12 @@ pub fn remove_account(app: AppHandle, id: String) -> Result<(), String> {
     let Some(victim) = accounts.iter().find(|a| a.id == id).cloned() else {
         return Err("账号不存在".into());
     };
-    // 主表删除只动本机这一份：云端副本删掉不影响云端池（下次同步可能又拉回来）；
-    // 本机账号则记一笔「待删除」，下一次同步的并集不会把它从云端原样加回来。
-    // 云端池本身的删除走 `broker_delete_cloud_account`（按 key），不经这里。
-    let local_removal_only = broker::origin_of(&victim) == "cloud";
+    // 主列表删除无论来源（本地登录 / 云端副本）都只移除本机这一份，绝不写云端待删除
+    // （`deleted_keys`）。记一笔纯本机黑名单防止下一轮同步从池里拉回主列表；
+    // 云端池的删除只允许走「云端账号」弹窗 `broker_delete_cloud_account`。
     accounts.retain(|a| a.id != id);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
-    if !local_removal_only {
-        broker::note_deleted_account(&victim);
-    }
+    broker::note_local_removed(&victim);
     Ok(())
 }
 
@@ -683,10 +665,13 @@ pub fn broker_delete_cloud_account(
     if !broker::bound() {
         return Err("本机未绑定凭证池".into());
     }
+    if !broker::status().is_renewer {
+        return Err("云端账号只允许当前续签设备在「云端账号」弹窗中删除".into());
+    }
     let dir = data_dir(&app);
     let mut accounts = accounts::load_accounts(&dir);
     let before = accounts.len();
-    accounts.retain(|a| broker::item_key_of(a).trim() != key);
+    accounts.retain(|a| !broker::matches_cloud_key(a, &key));
     if accounts.len() != before {
         accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
     }
@@ -703,6 +688,9 @@ pub fn broker_restore_account(
     app: AppHandle,
     key: String,
 ) -> Result<Option<broker::CloudSnapshot>, String> {
+    if !broker::status().is_renewer {
+        return Err("云端账号只允许当前续签设备在「云端账号」弹窗中恢复".into());
+    }
     let Some(tomb) = broker::find_cloud_tombstone(&key) else {
         return Err("这条已删除记录不在了（可能已被别的机器恢复）".into());
     };
@@ -815,6 +803,10 @@ pub async fn checkin_one(app: AppHandle, id: String) -> Result<accounts::Account
         );
     }
     let rec = checkin::do_checkin(&accounts[idx], &settings.default_base_url).await;
+    if checkin::checkin_auth_rejected(&rec) {
+        let tok = accounts[idx].token.clone();
+        crate::broker::apply_token_rejections(&dir, &mut accounts, &[tok]).await;
+    }
     accounts[idx].last = Some(rec.clone());
     logs::push(
         &dir,
@@ -877,6 +869,7 @@ pub async fn refresh_all(app: AppHandle) -> Result<Vec<accounts::AccountView>, S
     // 采集与记账分开：先把读数攒齐（网络在锁外），最后一次性并入内存台账。
     // 这样既不会跨 `await` 持锁，也不会出现「改到一半被别的路径那份旧副本覆盖」。
     let mut readings = Vec::with_capacity(accounts.len());
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for i in 0..accounts.len() {
         // 账号之间留抖动：每账号三四个请求，N 个账号零间隔打出去就是脚本形态。
         // 首个账号不等（它前面本就没有请求，也让首条结果尽快回到界面）
@@ -887,10 +880,13 @@ pub async fn refresh_all(app: AppHandle) -> Result<Vec<accounts::AccountView>, S
         let _ = ensure_fresh_token(&mut accounts[i]).await;
         let host = account_host(&accounts[i]);
         // 1) 资源视图：剩余积分 + 最早过期时间 + 逐包明细 —— 一次拉取，全部进台账。
-        //    顺手把**活性结论**落盘（401 标死 / 读到数据清除，见 `checkin::apply_liveness`）：
-        //    broker::adopt 的失效抢救规则靠它把池里的活票救下来。
+        //    读到积分会清除本机死标（`apply_liveness`）；401 先收集，循环后统一跟云端票
+        //    核对一致才标死，避免旧票 401 误杀账号。
         let view = checkin::fetch_resource_view(&client, &host, &accounts[i].token).await;
         checkin::apply_liveness(&mut accounts[i], &view);
+        if view.auth_rejected {
+            rejected_tokens.push(accounts[i].token.clone());
+        }
         readings.push(ledger::Reading {
             id: accounts[i].id.clone(),
             packages: view.packages,
@@ -911,6 +907,8 @@ pub async fn refresh_all(app: AppHandle) -> Result<Vec<accounts::AccountView>, S
             format!("积分台账落盘失败：{e}"),
         );
     }
+    // 401 判死统一先与云端票对比：一致才写进本地死亡标志（并上报云端），随下面统一落盘
+    crate::broker::apply_token_rejections(&dir, &mut accounts, &rejected_tokens).await;
     // 积分读数从刚写好的台账配上账号一起返回（界面口径与台账同源）；
     // 落盘只写账号本身 —— 积分是台账的投影，不进 accounts.json
     let views = accounts::view_accounts(accounts.clone(), &dir);
@@ -941,8 +939,14 @@ pub async fn refresh_account_credits(
     let client = crate::http::api_client();
     let host = account_host(&accounts[i]);
     let view = checkin::fetch_resource_view(&client, &host, &accounts[i].token).await;
-    // 活性结论就地生效（401 标死 / 读到数据清除），随下面的保存一起落盘
+    // 读到积分 → 清除死标；401 → 先与云端票核对一致再标死（只改内存，随下面统一落盘）
+    let rejected_tokens = if view.auth_rejected {
+        vec![accounts[i].token.clone()]
+    } else {
+        Vec::new()
+    };
     checkin::apply_liveness(&mut accounts[i], &view);
+    crate::broker::apply_token_rejections(&dir, &mut accounts, &rejected_tokens).await;
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let reading = ledger::Reading {
         id: accounts[i].id.clone(),
@@ -989,6 +993,7 @@ pub(crate) async fn checkin_all_inner(
     }
     let settings = accounts::load_settings(&dir);
     let order = visit_order(accounts.len(), settings.shuffle_checkin_order);
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for (step, &i) in order.iter().enumerate() {
         if let Some(secs) = gap_seconds(&settings, scheduled, step) {
             tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
@@ -1014,6 +1019,9 @@ pub(crate) async fn checkin_all_inner(
             );
         }
         let rec = checkin::do_checkin(&accounts[i], &settings.default_base_url).await;
+        if checkin::checkin_auth_rejected(&rec) {
+            rejected_tokens.push(accounts[i].token.clone());
+        }
         accounts[i].last = Some(rec.clone());
         logs::push(
             &dir,
@@ -1028,6 +1036,8 @@ pub(crate) async fn checkin_all_inner(
     // 本次每个账号都真的签到过（`visit_order` 是 `0..n` 的一个排列），所以整批都算新读数。
     let checked: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
     record_checkin_credits(&dir, &accounts, &checked);
+    // 签到遇 401 的票统一走「本地票与云端票核对一致才标死」，随下面一起落盘
+    crate::broker::apply_token_rejections(&dir, &mut accounts, &rejected_tokens).await;
     // 视图在台账写完**之后**取，才能带上刚读到的余额；落盘仍只写账号本身
     let views = accounts::view_accounts(accounts.clone(), &dir);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
@@ -1852,10 +1862,11 @@ pub fn clear_logs(app: AppHandle) -> Result<(), String> {
 ///
 /// 返回第二项是**采样时刻**：增量按它归属到「采样时刻所属的那个小时」，
 /// 所以必须在这里定下来（而不是入账那一刻），否则跨整点时归属会漂。
-pub(crate) async fn fetch_samples(accounts: &[Account]) -> (String, Vec<ledger::Reading>) {
+pub(crate) async fn fetch_samples(dir: &Path, accounts: &[Account]) -> (String, Vec<ledger::Reading>) {
     let client = crate::http::api_client();
     let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut readings = Vec::with_capacity(accounts.len());
+    let mut rejected_tokens: Vec<String> = Vec::new();
     for (i, a) in accounts.iter().enumerate() {
         // 账号之间留抖动：这是后台按小时跑的批量请求，零间隔连发就是脚本形态
         if i > 0 {
@@ -1863,9 +1874,9 @@ pub(crate) async fn fetch_samples(accounts: &[Account]) -> (String, Vec<ledger::
         }
         let host = account_host(a);
         let view = checkin::fetch_resource_view(&client, &host, &a.token).await;
-        if view.auth_rejected {
-            // 采样只是只读顺手拉积分；401 同样说明这张票已吊销 → 上报云端判死
-            crate::broker::report_invalid_token_bg(&a.token);
+        if view.auth_rejected && a.invalidated_at.is_none() {
+            // 已判死的票不再重复上报；未判死的先收集，循环后统一跟云端票核对一致再标死
+            rejected_tokens.push(a.token.clone());
         }
         readings.push(ledger::Reading {
             id: a.id.clone(),
@@ -1873,6 +1884,9 @@ pub(crate) async fn fetch_samples(accounts: &[Account]) -> (String, Vec<ledger::
             credits: view.credits,
             expiry_ms: view.earliest_expiry_ms,
         });
+    }
+    if !rejected_tokens.is_empty() {
+        crate::broker::note_tokens_rejected(dir, &rejected_tokens).await;
     }
     (at, readings)
 }
@@ -2016,7 +2030,7 @@ pub async fn credit_briefing_enable(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
     // 采集在锁外完成，入账一次性做完（Baseline 口径），并顺带把新读数广播给界面
-    let (at, readings) = fetch_samples(&accounts).await;
+    let (at, readings) = fetch_samples(&dir, &accounts).await;
     apply_samples(&app, &readings, &at, true);
 
     // 起点条目用刚采到的余额读数（rebaseline 把它们写进了台账，且读数时刻就是此刻 ⇒ 同小时）

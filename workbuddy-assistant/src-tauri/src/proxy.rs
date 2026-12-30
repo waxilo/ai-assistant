@@ -1419,14 +1419,22 @@ fn stream_response(
     path: &str,
 ) {
     let status = resp.status().as_u16();
-    // 官方接口用这张票回 401：这张凭证已被吊销，本机标死并上报云端（判死跨机生效）。
+    // 官方接口用这张票回 401：先与云端池里的票对比（一致才写本地死亡标志并上报云端）。
+    // stream_response 是同步函数，异步核对丢进后台任务；判死成立才记对客「凭证失效」事件。
     if status == 401 {
-        crate::broker::note_token_rejected(dir, &account.token);
-        let _ = stealth::journal_append(
-            dir,
-            "proxy_auth_rejected",
-            &format!("上游返回 401：账号「{}」的凭证已判死（后续不再选它）", account.name),
-        );
+        let dir_buf = dir.to_path_buf();
+        let token = account.token.clone();
+        let name = account.name.clone();
+        tauri::async_runtime::spawn(async move {
+            let dead = crate::broker::note_tokens_rejected(&dir_buf, std::slice::from_ref(&token)).await;
+            if !dead.is_empty() {
+                let _ = stealth::journal_append(
+                    &dir_buf,
+                    "proxy_auth_rejected",
+                    &format!("上游返回 401：账号「{name}」的凭证已判死（后续不再选它）"),
+                );
+            }
+        });
     }
     // 诊断用：上游返回 4xx/5xx 时落盘，便于区分「代理自己回的 400」与「上游 400 透传」
     if status >= 400 {
@@ -1747,8 +1755,8 @@ async fn choose_account(
             );
         }
     }
-    for token in &rejected_tokens {
-        crate::broker::note_token_rejected(dir, token);
+    if !rejected_tokens.is_empty() {
+        crate::broker::note_tokens_rejected(dir, &rejected_tokens).await;
     }
     if let Some(conv) = conv {
         // 记录「该会话 × 模型上次选了谁」，仅供动态判变化（见 `sticky_put`）；

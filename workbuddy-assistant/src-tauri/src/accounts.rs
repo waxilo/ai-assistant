@@ -67,8 +67,8 @@ pub struct Account {
     /// 绝不再把昨天的本地缓存或一次本地报错当成确定状态）。
     #[serde(default)]
     pub checked_today: Option<bool>,
-    /// **活性判定**：额度接口对这张 token 返回 401 的时刻（毫秒，见
-    /// `checkin::apply_liveness`）。
+    /// **活性判定**：额度接口对这张 token 返回 401、且与云端池票核对一致后写入的时刻（毫秒，
+    /// 统一由 `broker::note_tokens_rejected` / `broker::apply_token_rejections` 写入）。
     ///
     /// 这是唯一可信的「票已被吊销」证据 —— `expires_at` 只是本地记的账，服务端可以
     /// 提前作废一张到期时间还在未来的票。`broker::adopt` 的失效抢救规则用它：
@@ -115,6 +115,13 @@ pub struct AccountView {
     /// 与 `origin` 正交：本地登录后上传云端的账号仍是 `origin = "local"`（它始终由
     /// 本机无条件续签），但这里为 `true` —— 界面据此同时显示「本地登录」与「云端」。
     pub on_cloud: bool,
+    /// 这张 token 在服务端绑定的设备 ID（投影，不落盘）。
+    ///
+    /// 仅当从 `/v2/plugin/auth/sessions` 查到**非空**绑定且与当前 token 匹配时有值；
+    /// 未绑定 / 未查到 / 查询失败都是 `None`，界面据此回退 `origin` 标签。不影响续签归属。
+    pub bound_device_id: Option<String>,
+    /// 本机设备 ID（`~/.workbuddy/device-id`），给界面比对「是否本机」用。
+    pub local_device_id: Option<String>,
 }
 
 impl AccountView {
@@ -123,11 +130,15 @@ impl AccountView {
         let credits = ledger::store(dir).fact_of(&account.id);
         let origin = crate::broker::origin_of(&account);
         let on_cloud = crate::broker::on_cloud(&account);
+        let bound_device_id = crate::device::bound_for(dir, &account);
+        let local_device_id = crate::device::local_device_id();
         AccountView {
             account,
             credits,
             origin,
             on_cloud,
+            bound_device_id,
+            local_device_id,
         }
     }
 }
@@ -255,9 +266,9 @@ pub struct Settings {
     pub auto_update_enabled: bool,
     /// 静默更新的每日时刻，24 小时制 `HH:MM`。
     ///
-    /// 默认 05:00 —— 这个点机器通常空闲，自动重启不会打断正在用的接管与签到。
-    /// 语义是「**不早于**该时刻、每天最多一次」：夜里关机/休眠错过之后，
-    /// 当天首次轮询就补做（否则「默认凌晨 5 点」对从不留夜机的用户等于永不生效）。
+    /// 默认 05:00 —— 只约束**前台窗口开着**时的自动更新时刻（后台运行不等待它）。
+    /// 语义是「**不早于**该时刻」：夜里关机/休眠错过之后，当天首次轮询且窗口开着时补做；
+    /// 应用收在托盘/最小化后台时，启动满 5 分钟即直接静默更新（见 `autoupdate::should_attempt`）。
     #[serde(default = "default_auto_update_time")]
     pub auto_update_time: String,
     /// 关闭 WorkBuddy 的云端托管策略与企业终端钩子（**本地沙箱保留**）。
@@ -516,6 +527,8 @@ mod tests {
             }),
             origin: "local",
             on_cloud: false,
+            bound_device_id: None,
+            local_device_id: None,
         }
     }
 

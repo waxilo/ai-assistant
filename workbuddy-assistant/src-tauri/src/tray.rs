@@ -208,6 +208,99 @@ fn debounced() -> bool {
     false
 }
 
+/// 更新重启前主窗口显隐状态的一次性标记文件名（写在应用数据目录）。
+///
+/// 为什么用文件而不是命令行参数：Windows 更新由 NSIS 安装器 `/R` 负责拉起新进程，
+/// macOS 走 `AppHandle::restart()`，两者都不保证透传我们自定义的 argv；
+/// 数据目录标记文件对两个平台一视同仁，且在进程 `exit(0)` 前落盘最稳。
+const RESTART_STATE_FILE: &str = "restart-window.json";
+
+/// 标记有效期：10 分钟。更新重启正常在几十秒内完成；
+/// 若装完一直没启动（例如用户手动关机、几小时后再双击图标），过期标记作废，
+/// 绝不让用户双击图标时窗口反而打不开。
+const RESTART_STATE_TTL_MS: i64 = 10 * 60 * 1000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RestartWindowState {
+    background: bool,
+    at: i64,
+}
+
+/// 主窗口当前是否处于「后台」：不可见（收在托盘）或已最小化，都算后台。
+pub(crate) fn is_main_in_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    match app.get_webview_window("main") {
+        Some(win) => !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false),
+        None => true,
+    }
+}
+
+/// 解析一次性重启标记：过期、超前（时钟大幅回拨）或 JSON 损坏一律视为无效（返回 None）。
+fn parse_restart_state(raw: &str, now_ms: i64) -> Option<bool> {
+    let st: RestartWindowState = serde_json::from_str(raw).ok()?;
+    let age = now_ms - st.at;
+    if age < -60_000 || age > RESTART_STATE_TTL_MS {
+        return None;
+    }
+    Some(st.background)
+}
+
+/// 安装器接管进程之前调用：把此刻主窗口「是否后台」写进一次性标记。
+/// 失败只打 stderr、不影响更新本身（最坏结果只是重启后照常展开窗口）。
+pub fn note_restart_window_state<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let background = is_main_in_background(app);
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[tray] 创建数据目录失败，未能记录重启窗口状态：{e}");
+        return;
+    }
+    let body = serde_json::to_vec(&RestartWindowState {
+        background,
+        at: chrono::Utc::now().timestamp_millis(),
+    });
+    if let Ok(bytes) = body {
+        if let Err(e) = std::fs::write(dir.join(RESTART_STATE_FILE), bytes) {
+            eprintln!("[tray] 写重启窗口状态标记失败：{e}");
+        }
+    }
+}
+
+/// 启动 `setup` 末尾统一调用：决定本次主窗口是展开还是留在托盘后台。
+///
+/// `tauri.conf.json` 已把主窗口设为 `visible: false`（启动全程不闪窗），因此：
+/// - 标记有效且 `background == true`（更新前在后台）→ 保持隐藏 + 摘 macOS Dock 图标，后台静默运行；
+/// - 其它情况（普通双击启动 / 标记过期 / 更新前窗口开着）→ `show_main` 恢复显示并聚焦。
+///
+/// 标记**只消费一次**：读完立即删除，保证用户下次双击图标一定能打开窗口。
+pub fn apply_startup_window_state(app: &AppHandle) {
+    let mut state: Option<bool> = None;
+    if let Ok(dir) = app.path().app_data_dir() {
+        let path = dir.join(RESTART_STATE_FILE);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            state = parse_restart_state(&raw, chrono::Utc::now().timestamp_millis());
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if state == Some(true) {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        set_dock_visible(app, false);
+        if let Ok(dir) = app.path().app_data_dir() {
+            crate::logs::push(
+                &dir,
+                crate::logs::CAT_SYSTEM,
+                "系统",
+                true,
+                "更新完成：按重启前状态保持后台静默运行（未展开主窗口，点击托盘图标可唤回）",
+            );
+        }
+    } else {
+        show_main(app);
+    }
+}
+
 /// 显示并聚焦主窗口（托盘菜单 / macOS Dock 重新激活共用）。
 ///
 /// 顺序与「收进托盘」相反，且**故意的**：先把 Dock 图标还回来（切回 `Regular`），
@@ -286,6 +379,24 @@ mod tests {
             rgba.extend_from_slice(&[128, 128, 128, 255]);
         }
         Image::new(&rgba, size, size).to_owned()
+    }
+
+    #[test]
+    fn restart_window_state_only_honored_within_ttl() {
+        let now = 1_800_000_000_000i64;
+        // 10 分钟内：后台标记为 true、前台标记为 false 都如实返回
+        let bg = serde_json::to_string(&RestartWindowState { background: true, at: now - 60_000 }).unwrap();
+        assert_eq!(parse_restart_state(&bg, now), Some(true));
+        let fg = serde_json::to_string(&RestartWindowState { background: false, at: now - 60_000 }).unwrap();
+        assert_eq!(parse_restart_state(&fg, now), Some(false));
+        // 恰好 10 分钟边界仍有效，超出即失效（双击图标绝不能被陈旧标记拦截）
+        let edge = serde_json::to_string(&RestartWindowState { background: true, at: now - RESTART_STATE_TTL_MS }).unwrap();
+        assert_eq!(parse_restart_state(&edge, now), Some(true));
+        let stale = serde_json::to_string(&RestartWindowState { background: true, at: now - RESTART_STATE_TTL_MS - 1 }).unwrap();
+        assert_eq!(parse_restart_state(&stale, now), None);
+        // 时钟大幅回拨与未来时间戳视为损坏
+        assert_eq!(parse_restart_state(&serde_json::to_string(&RestartWindowState { background: true, at: now + 300_000 }).unwrap(), now), None);
+        assert_eq!(parse_restart_state("not json", now), None);
     }
 
     #[test]

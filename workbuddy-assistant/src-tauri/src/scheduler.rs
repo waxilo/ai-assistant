@@ -79,7 +79,7 @@ pub(crate) struct DayTarget {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct ScheduleState {
+pub(crate) struct ScheduleState {
     /// 最后一次定时执行的日期（`YYYY-MM-DD`）
     #[serde(default)]
     last_run_date: Option<String>,
@@ -101,13 +101,15 @@ struct ScheduleState {
     /// 所以每天最多一条。先落盘再推送：推送失败也不该让同一份简报反复重推。
     #[serde(default)]
     last_briefing_push_date: Option<String>,
-    /// 最后一次执行静默更新的日期（`YYYY-MM-DD`）
+    /// 最后一次**成功完成**静默更新的日期（`YYYY-MM-DD`：装完新版本或确认已是最新）。
     ///
-    /// 「当天**尝试**过」就记 —— 成功、失败、查到已是最新都算。失败不当天重试是有意的：
-    /// 网络断的时候每一跳（30s）都重下一遍安装包，就成了重试风暴。
-    /// 也必须是落盘状态：否则重启一次就可能在同一天里再更新一遍。
+    /// 只有成功完成才记它；失败不记 —— 失败只写 `last_auto_update_attempt_ms` 进入 1 小时冷却，
+    /// 既防网络故障时每 30 秒重下一遍安装包（重试风暴），又把今天后续兜底机会留出来。
     #[serde(default)]
-    last_auto_update_date: Option<String>,
+    pub(crate) last_auto_update_date: Option<String>,
+    /// 最近一次静默更新**尝试**的时刻（毫秒时间戳，含失败）：用于失败冷却 1 小时内不再撞墙。
+    #[serde(default)]
+    pub(crate) last_auto_update_attempt_ms: Option<i64>,
 }
 
 fn state_file(dir: &Path) -> PathBuf {
@@ -121,7 +123,7 @@ fn load_state(dir: &Path) -> ScheduleState {
         .unwrap_or_default()
 }
 
-fn save_state(dir: &Path, st: &ScheduleState) {
+pub(crate) fn save_state(dir: &Path, st: &ScheduleState) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -279,16 +281,8 @@ pub fn spawn(app: AppHandle) {
             // 执行时会把调度线程**阻塞**几十秒（下载 + 安装）—— 凌晨那个点上的
             // 其它定时任务（签到 / 简报）都是分钟级容错，被推迟一会儿没有影响。
             let mut state = load_state(&dir);
-            if autoupdate::maybe_run(
-                &app,
-                &dir,
-                &settings,
-                &mut state.last_auto_update_date,
-                started,
-            ) {
-                // 「今天已跑」必须当场落盘：Windows 上安装会 exit(0)，晚了就写不进去
-                save_state(&dir, &state);
-            }
+            // 记账与落盘由 autoupdate 内部在尝试前完成（Windows 安装会 exit(0)，不能等返回后再存）
+            autoupdate::maybe_run(&app, &dir, &settings, &mut state, started);
 
             if !settings.schedule_enabled {
                 continue;
@@ -565,7 +559,7 @@ fn maybe_seal_briefing(app: &AppHandle, dir: &Path, settings: &Settings, at_star
         // 见 `commands::fetch_samples` / `commands::apply_samples`。
         // 这里用正常记账（不是 baseline）：断档期攒下的量虽然归不到具体的小时，
         // 但它**是真的消耗**，丢掉会让总账少算。归到「恢复后的那个小时」是最不坏的归属。
-        let (at, readings) = tauri::async_runtime::block_on(commands::fetch_samples(&accounts));
+        let (at, readings) = tauri::async_runtime::block_on(commands::fetch_samples(&data_dir, &accounts));
         commands::apply_samples(app, &readings, &at, false);
     }
 
@@ -808,6 +802,7 @@ mod tests {
                 last_briefing_push_date: Some("2026-09-13".into()),
                 // 静默更新的「今天已跑」也必须在盘上：丢了就会在重启后同一天再更一遍
                 last_auto_update_date: Some("2026-09-14".into()),
+                last_auto_update_attempt_ms: None,
             },
         );
         let loaded = load_state(&dir);

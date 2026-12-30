@@ -10,11 +10,16 @@
 //! 区别只在**谁触发**：手动那个由按钮触发并实时画进度条，这个由时钟触发、
 //! 只发一条事件让侧边栏挂个「正在自动更新」。
 //!
-//! ## 触发语义：不早于设定时刻，每天最多一次
+//! ## 触发语义：后台立即静默更新，前台等到设定时刻
 //!
-//! 不是「恰好等于 HH:MM」—— 轮询有粒度（30s 一跳），后者必然漏。而「不早于」+
-//! 当天记账带来一个必要的补做能力：默认的凌晨 5 点对**夜里关机的机器**是永远
-//! 不会命中的时刻，于是当天首次轮询就补上（见 [`due`]）。
+//! - **应用在后台**（主窗口隐藏到托盘或最小化）：运行满 `MIN_UPTIME` 后直接检查并静默更新，
+//!   **不等 `auto_update_time`**。配合「完全静默安装（NSIS `/S`）+ 重启后保持后台标记」，
+//!   用户全程看不到窗口弹出，安装完也收在后台。
+//! - **窗口在前台开着**（可见且未最小化）：仍等到预设时刻 `HH:MM`（不早于该时刻即补做）
+//!   再自动更新，避免用户正用着界面时被突然重启。
+//! - **每天最多成功一次**：只有「装完新版本」或「查到已是最新」才记 `last_auto_update_date = today`；
+//!   失败不记成功日期（不浪费凌晨预设时刻的兜底机会），只记尝试时间戳并进入 1 小时失败冷却，
+//!   既杜绝 30 秒一跳的重试风暴，也给后台网络抖动后的自动恢复留了后路。
 //!
 //! ## 两道保险
 //!
@@ -67,7 +72,7 @@ pub enum Outcome {
     /// 直接 `exit(0)`，由安装器的 `/R` 负责重启。留着是为了 macOS / Linux 与非
     /// Windows 平台的日志。
     Installed { to: String },
-    /// 失败（网络 / 验签 / 安装）。今天不再重试。
+    /// 失败（网络 / 验签 / 安装）。进入 1 小时冷却，不记当天完成。
     Failed(String),
 }
 
@@ -115,7 +120,7 @@ pub fn run(app: &AppHandle, dir: &Path) -> Outcome {
                 logs::CAT_SYSTEM,
                 "系统",
                 false,
-                format!("静默更新失败（明天再试）：{e}"),
+                format!("静默更新失败（冷却 1 小时后或预设时刻再试）：{e}"),
             );
             Outcome::Failed(e)
         }
@@ -182,6 +187,8 @@ async fn install_if_available(app: &AppHandle, dir: &Path) -> Result<Option<Stri
 
     let before_install = || {
         // ⚠️ 这是 Windows 上**最后一次**能写盘的机会（install → exit(0)）。
+        // 记下更新前主窗口是否在后台：重启后若原在托盘后台则不再弹窗打扰。
+        crate::tray::note_restart_window_state(app);
         logs::push(
             dir,
             logs::CAT_SYSTEM,
@@ -216,32 +223,83 @@ fn emit(app: &AppHandle, e: Evt) {
     let _ = app.emit(EVENT, e);
 }
 
-/// 供调度线程调用：把「该不该跑」的判定与当天记账收在一处，
-/// 免得三处调用点各自写一遍 `last_auto_update_date`（漏一处就是重复下载）。
+/// 失败冷却窗口：1 小时。网络断 / 镜像全挂时最多一小时撞一次墙，
+/// 既不造成 30 秒一跳的下载风暴，也不会把偶发抖动拖成一整天都更不上。
+pub(crate) const FAIL_RETRY_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+
+/// 本轮是否该执行静默更新（纯函数，便于覆盖后台/前台/冷却/当天已完成所有边界）。
 ///
-/// 返回 `true` 表示本次真的执行了。
+/// - `last_ok_date == today`：今天已装过或已确认最新 → 不再跑；
+/// - 距上次尝试不足 [`FAIL_RETRY_COOLDOWN_MS`] → 冷却中不跑；
+/// - `in_background == true`（窗口隐藏或最小化）→ **直接跑，不等 `time`**；
+/// - `in_background == false`（窗口在前台开着）→ 仍等 `due`（不早于 `time`）。
+pub(crate) fn should_attempt(
+    now: chrono::NaiveDateTime,
+    now_ms: i64,
+    time: &str,
+    last_ok_date: Option<&str>,
+    last_attempt_ms: Option<i64>,
+    in_background: bool,
+) -> bool {
+    let today = now.date().format("%Y-%m-%d").to_string();
+    if last_ok_date == Some(today.as_str()) {
+        return false;
+    }
+    if let Some(last) = last_attempt_ms {
+        let age = now_ms - last;
+        if age >= -60_000 && age < FAIL_RETRY_COOLDOWN_MS {
+            return false;
+        }
+    }
+    if in_background {
+        return true;
+    }
+    due(now, time, None)
+}
+
+/// 供调度线程每跳调用：判定该不该跑、尝试前落盘记账、按结果更新当天完成状态。
+///
+/// 落盘全部在**调用 `run` 之前**完成第一次（写 `last_auto_update_attempt_ms`），
+/// 因为 Windows 上安装器接管进程会 `exit(0)`，`run` 可能永不返回。
 pub fn maybe_run(
     app: &AppHandle,
     dir: &Path,
     settings: &Settings,
-    last_date: &mut Option<String>,
+    state: &mut crate::scheduler::ScheduleState,
     started: Instant,
-) -> bool {
-    if !settings.auto_update_enabled {
-        return false;
+) {
+    if !settings.auto_update_enabled || started.elapsed() < MIN_UPTIME {
+        return;
     }
-    if started.elapsed() < MIN_UPTIME {
-        return false;
+    let now_dt = chrono::Local::now().naive_local();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let in_background = crate::tray::is_main_in_background(app);
+    if !should_attempt(
+        now_dt,
+        now_ms,
+        &settings.auto_update_time,
+        state.last_auto_update_date.as_deref(),
+        state.last_auto_update_attempt_ms,
+        in_background,
+    ) {
+        return;
     }
-    let now = chrono::Local::now().naive_local();
-    if !due(now, &settings.auto_update_time, last_date.as_deref()) {
-        return false;
+
+    // 先记尝试时间并落盘 → 防 Windows exit(0) 丢记账 / 重启立刻重下
+    state.last_auto_update_attempt_ms = Some(now_ms);
+    crate::scheduler::save_state(dir, state);
+
+    let outcome = run(app, dir);
+    let today = now_dt.date().format("%Y-%m-%d").to_string();
+    match outcome {
+        Outcome::NoUpdate | Outcome::Installed { .. } => {
+            state.last_auto_update_date = Some(today);
+        }
+        Outcome::Failed(_) => {
+            // 不记 last_auto_update_date：保留预设时刻兜底；attempt_ms 已落盘进入 1 小时冷却
+        }
     }
-    // **先记账再执行**：Windows 上安装会 exit(0)，回头再写就来不及了。
-    // 失败也算跑过（见本文件头「尝试过就记账」）。
-    *last_date = Some(now.date().format("%Y-%m-%d").to_string());
-    run(app, dir);
-    true
+    crate::scheduler::save_state(dir, state);
 }
 
 #[cfg(test)]
@@ -281,5 +339,30 @@ mod tests {
         }
         // 宽容形态照常识别：`9:7` 与 `09:07` 等价（normalize_time 负责归一）
         assert!(due(at("2026-10-24 12:00"), "9:7", None));
+    }
+
+    #[test]
+    fn background_updates_immediately_without_waiting_for_time_but_foreground_waits() {
+        let now = at("2026-10-24 10:15");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // 后台：早上 10:15，预设 05:00 或 22:00 都不重要，直接跑
+        assert!(should_attempt(now, now_ms, "22:00", None, None, true));
+        // 前台：22:00 还没到 → 不跑；过了 22:00 → 跑
+        assert!(!should_attempt(now, now_ms, "22:00", None, None, false));
+        assert!(should_attempt(at("2026-10-24 22:00"), now_ms, "22:00", None, None, false));
+        // 今天已成功完成（装过或确认最新）→ 后台也不重复跑
+        assert!(!should_attempt(now, now_ms, "05:00", Some("2026-10-24"), None, true));
+    }
+
+    #[test]
+    fn failed_attempt_enters_one_hour_cooldown_without_losing_same_day_retry() {
+        let t0 = 1_800_000_000_000i64;
+        let now = at("2026-10-24 10:15");
+        let last_fail = t0 - FAIL_RETRY_COOLDOWN_MS + 1; // 还差 1ms 满一小时
+        assert!(!should_attempt(now, t0, "05:00", None, Some(last_fail), true), "冷却未满后台也不撞");
+        assert!(!should_attempt(now, t0, "05:00", None, Some(last_fail), false), "冷却未满到点也不撞");
+        // 满一小时：后台立即重试，不必等预设时刻
+        let after = t0 - FAIL_RETRY_COOLDOWN_MS;
+        assert!(should_attempt(now, t0, "22:00", None, Some(after), true));
     }
 }

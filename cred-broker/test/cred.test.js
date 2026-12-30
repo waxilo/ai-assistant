@@ -1062,7 +1062,7 @@ test("任一客户端上报 401：只判死匹配的那张 token，重报幂等�
   assert.equal(r.status, 200);
   assert.equal(r.data.matched, 1);
   assert.equal(r.data.marked, 1);
-  assert.equal(r.data.version, 1);
+  assert.equal(r.data.version, 0, "判死不再顶版本号（在途租约不因判死而 CAS 失败）");
 
   const got = await call(env, "GET", `/v1/pool/${uuid}`);
   const a = got.data.items.find((i) => i.key === "a");
@@ -1076,7 +1076,7 @@ test("任一客户端上报 401：只判死匹配的那张 token，重报幂等�
   });
   assert.equal(again.status, 200);
   assert.equal(again.data.marked, 0, "重复上报幂等");
-  assert.equal(again.data.version, 1, "已判死不推进版本号");
+  assert.equal(again.data.version, 0, "已判死不推进版本号");
 
   const miss = await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
     body: { access_token: "at-不存在" },
@@ -1158,7 +1158,7 @@ test("死票不能顶掉另一张活票（不同 token 且提交自带 invalidat
     body: { access_token: "at-live" },
   });
   assert.equal(r.data.marked, 1);
-  assert.equal(r.data.version, 2, "新判死推进版本");
+  assert.equal(r.data.version, 1, "判死不推进版本号，由提交时事务内对账保证不死标不丢");
 });
 
 // ── 设备密钥包随池透传 ────────────────────────────────────────────────────────
@@ -1218,4 +1218,190 @@ test("私钥为空时四字段整体清空，不保留半截公钥或 device_id"
   assert.equal(it.private_key_pem, "");
   assert.equal(it.public_key_pem, "");
   assert.equal(it.device_id, "");
+});
+
+// ── 2026-12-30 多客户端续签/判死/同步加固 ────────────────────────────────────
+
+const jwtWith = (sub, iat) => {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  return `${b64({ alg: "none" })}.${b64({ sub, iat, exp: iat + 86400 })}.sig`;
+};
+
+test("活票防回滚：池里活行的 iat 更新时，任何客户端提交旧 iat 的票都盖不掉新链", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [
+    item("19152062883", {
+      access_token: jwtWith("sub-2883", 1000),
+      refresh_token: "rt-new",
+    }),
+  ]);
+  // 旧版本客户端（比如本地登录优先的 Local 分支）拿着 iat=900 的旧票 PUT 整池
+  const lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "old-client" });
+  const put = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "old-client",
+    body: {
+      version: lease.data.version,
+      items: [
+        item("19152062883", {
+          name: "新昵称", // 元数据照常合并
+          access_token: jwtWith("sub-2883", 900),
+          refresh_token: "rt-old",
+        }),
+      ],
+    },
+  });
+  assert.equal(put.status, 200);
+  const got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items[0].access_token, jwtWith("sub-2883", 1000), "新 AT 不被旧票回滚");
+  assert.equal(got.data.items[0].refresh_token, "rt-new", "新 RT 不被旧 RT 盖掉");
+  assert.equal(got.data.items[0].name, "新昵称");
+
+  // 更新 iat 的新票（比如重新登录）照常覆盖活行
+  const lease2 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "fresh-login" });
+  await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "fresh-login",
+    body: {
+      version: lease2.data.version,
+      items: [
+        item("19152062883", {
+          access_token: jwtWith("sub-2883", 1100),
+          refresh_token: "rt-fresher",
+        }),
+      ],
+    },
+  });
+  const got2 = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got2.data.items[0].refresh_token, "rt-fresher", "更新 iat 的新票正常替换");
+});
+
+test("同身份活行归并：打码 key 与完整 key 不会在同一池里并存两行", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [
+    item("17382176803", {
+      phone: "17382176803",
+      access_token: jwtWith("sub-A", 100),
+      refresh_token: "rt-1",
+    }),
+  ]);
+  // 只带打码 key 提交（不点名 revive），归并到已有完整 key 活行而不是另起一行
+  const lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m-mask" });
+  await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m-mask",
+    body: {
+      version: lease.data.version,
+      items: [
+        item("173****6803", {
+          phone: "173****6803",
+          access_token: jwtWith("sub-A", 120),
+          refresh_token: "rt-2",
+        }),
+      ],
+    },
+  });
+  const got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items.length, 1, "同账号只留一行活条目");
+  assert.equal(got.data.items[0].key, "17382176803");
+  assert.equal(got.data.items[0].phone, "17382176803");
+  assert.equal(got.data.items[0].access_token, jwtWith("sub-A", 120), "更新 iat 的新票生效");
+  assert.deepEqual(got.data.deleted, [], "不产生同身份墓碑");
+});
+
+test("判死不顶版本：租约期间别的机器上报判死，持闸者仍能提交且死标不丢", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [
+    item("a"),
+    item("b", { access_token: "at-b", refresh_token: "rt-b" }),
+  ]);
+  const lease = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  // m1 持闸期间，m2 上报 b 判死
+  await call(env, "POST", `/v1/pool/${uuid}/invalidate`, {
+    actor: "m2",
+    body: { access_token: "at-b" },
+  });
+  const put = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m1",
+    body: { version: lease.data.version, items: [item("a"), item("b")] },
+  });
+  assert.equal(put.status, 200, "租约不会因判死而 CAS 冲突失败");
+  const got = await call(env, "GET", `/v1/pool/${uuid}`);
+  const b = got.data.items.find((i) => i.key === "b");
+  assert.ok(b.invalidated_at > 0, "提交也没把判死标记洗掉");
+});
+
+test("无冷却放闸：cooldown=false 立即释放租约且不进入全池冷却", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [item("a")]);
+  const l1 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  assert.equal(l1.data.granted, true);
+  const rel = await call(env, "POST", `/v1/pool/${uuid}/abort`, {
+    body: { note: "无需写回", cooldown: false },
+  });
+  assert.equal(rel.status, 200);
+  assert.equal(rel.data.retry_after, 0);
+  // m2 立刻就能抢到，不用等 180 秒租约到期，也没有 5 分钟冷却
+  const l2 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m2" });
+  assert.equal(l2.data.granted, true);
+});
+
+test("CAS 版本冲突时自动释放自己持有的废闸，不卡死后续其它机器抢闸", async () => {
+  const env = createEnv();
+  const uuid = await newPool(env, [item("a")]);
+  const l1 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  assert.equal(l1.data.granted, true);
+  // m1 拿过期版本号提交 → CAS 失败（409）
+  const stale = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m1",
+    body: { version: 999, items: [item("a")] },
+  });
+  assert.equal(stale.status, 409);
+  // m2 应该立刻能抢到闸（不需要等 l1 的 180 秒租约到期）
+  const l2 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m2" });
+  assert.equal(l2.data.granted, true, "m1 的废闸已在 CAS 失败时释放");
+});
+
+test("JWT 墓碑覆盖边界：同身份旧票（iat 不更新）即使换 key 也不能复活墓碑，新票或未点名旧规则放行", async () => {
+  const jwt = (sub, iat, username) => {
+    const h = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify({ sub, iat, preferred_username: username })).toString("base64url");
+    return `${h}.${p}.s`;
+  };
+  const env = createEnv();
+  const uuid = await newPool(env, [
+    item("17674785984", { phone: "17674785984", access_token: jwt("u176", 100, "17674785984") }),
+  ]);
+  // 删掉 176 号形成墓碑（t.key = 17674785984）
+  const l1 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m1" });
+  await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m1",
+    body: { version: l1.data.version, items: [] },
+  });
+  assert.equal((await call(env, "GET", `/v1/pool/${uuid}`)).data.deleted.length, 1);
+
+  // A. 未点名 revive 的旧票（iat=100 等于墓碑 iat），换成打码 key 提交 → 仍不复活
+  const l2 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m2" });
+  await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m2",
+    body: {
+      version: l2.data.version,
+      items: [item("176****5984", { phone: "176****5984", access_token: jwt("u176", 100, "17674785984") })],
+    },
+  });
+  let got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items.length, 0, "旧票换打码 key 也不能自动复活墓碑");
+  assert.equal(got.data.deleted.length, 1);
+
+  // B. 本地重新登录拿到新票（iat=200 > 100），未点名 revive 也允许同身份覆盖归并
+  const l3 = await call(env, "POST", `/v1/pool/${uuid}/lease`, { actor: "m3" });
+  const back = await call(env, "PUT", `/v1/pool/${uuid}`, {
+    actor: "m3",
+    body: {
+      version: l3.data.version,
+      items: [item("176****5984", { phone: "176****5984", access_token: jwt("u176", 200, "17674785984") })],
+    },
+  });
+  assert.equal(back.data.count, 1);
+  got = await call(env, "GET", `/v1/pool/${uuid}`);
+  assert.equal(got.data.items.length, 1);
+  assert.equal(got.data.items[0].access_token, jwt("u176", 200, "17674785984"));
+  assert.deepEqual(got.data.deleted, [], "新票覆盖墓碑后已删除列表清空");
 });

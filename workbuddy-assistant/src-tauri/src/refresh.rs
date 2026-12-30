@@ -90,6 +90,9 @@ pub fn should_refresh(expires_at: Option<i64>, now_ms: i64) -> bool {
 /// 死链（`RefreshError::dead`）后的冷却时长：重试一百次也是同一个结论。
 pub const DEAD_RENEW_BLOCK_MS: i64 = 6 * 3600 * 1000;
 
+/// 临时续签失败（超时/网络/5xx 等）的单账号退避：只歇这一条账号，**不拖停整池**。
+pub const TRANSIENT_RENEW_BLOCK_MS: i64 = 10 * 60 * 1000;
+
 /// 该账号是否仍在续签冷却期内。
 ///
 /// 冷却写在账号上并**随 accounts.json 落盘**（[`Account::renew_blocked_until`]）——
@@ -197,6 +200,7 @@ const DEAD_TOKEN_MARKS: &[&str] = &[
     "invalid refresh token",
     "refresh token expired",
     "token has expired",
+    "revoked",
 ];
 
 /// 业务拒绝是否等于「这条链死透了」。
@@ -262,16 +266,20 @@ pub(crate) fn parse_refresh_response(v: &Value, now_ms: i64) -> Result<Refreshed
 /// 返回 [`RefreshError`]：只有服务端明确拒票那一种算死链，其余都值得再试。
 pub async fn refresh(host: &str, token: &str, refresh_token: &str) -> Result<Refreshed, RefreshError> {
     let url = format!("{}/v2/plugin/auth/token/refresh", host.trim_end_matches('/'));
-    // 走插件授权族那一套头（`http::client_headers()`：Accept + Accept-Language），
-    // **不声明 `x-client-platform`**——续签端点是 `/v2/plugin/auth/*`，与 oauth 的
-    // state / token 同族，不是计费接口。这条路历史上本来就不带它、续签一直正常；
-    // 上一轮「统一身份」时顺手给加上了，反倒造出「同族两套头」的不一致。
-    let client = reqwest::Client::builder()
-        .timeout(crate::http::TIMEOUT)
-        .user_agent(crate::http::UA)
-        .default_headers(crate::http::client_headers())
-        .build()
-        .map_err(|e| RefreshError::transient(format!("初始化 HTTP 客户端失败：{e}")))?;
+    // 全进程复用一个直连客户端（连接池复用，不随环境变量代理抖动）：
+    // 与续签同族的 `/v2/plugin/auth/*` 不带 `x-client-platform`（见原注释），UA 用统一身份。
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(crate::http::TIMEOUT)
+                .user_agent(crate::http::UA)
+                .default_headers(crate::http::client_headers())
+                .no_proxy()
+                .build()
+                .expect("构建续签 HTTP 客户端失败")
+        })
+        .clone();
     let resp = client
         .post(&url)
         .header("X-Refresh-Token", refresh_token)

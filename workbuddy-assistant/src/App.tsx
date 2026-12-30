@@ -27,9 +27,9 @@ import {
   brokerClaimRenewer,
   brokerReleaseRenewer,
   brokerDeleteCloudAccount,
+  DEVICE_UPDATED_EVENT,
 } from "./api";
 import {
-  accountKey,
   accountLabel,
   tally,
   formatBytes,
@@ -208,6 +208,29 @@ export default function App() {
   // 页面切走再回来也不会各自再去拉一份不同时刻的数。
   useEffect(() => {
     bindCredits();
+  }, []);
+
+  // token 绑定设备查询在后台完成（不卡列表首屏），查完广播事件后重拉一次视图投影。
+  // 防抖合并：后台一轮只发一次事件，连续事件也只重拉一次。
+  useEffect(() => {
+    let timer: number | undefined;
+    let alive = true;
+    const un = listen(DEVICE_UPDATED_EVENT, () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!alive) return;
+        void listAccounts().then((acc) => {
+          if (!alive) return;
+          setAccounts(acc);
+          seedCredits(acc);
+        }).catch(() => {});
+      }, 250);
+    });
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      void un.then((f) => f());
+    };
   }, []);
 
   // 后台定时检查新版本，只为点亮侧边栏那颗黄点。
@@ -432,12 +455,9 @@ export default function App() {
 
   const removeOne = useCallback(
     async (a: Account) => {
-      const body =
-        a.origin === "cloud"
-          ? `确认删除本机副本「${accountLabel(a.name, a.phone)}」？云端池不受影响；下一轮同步可能又把它拉回来。`
-          : brokerStatus?.bound
-          ? `确认删除「${accountLabel(a.name, a.phone)}」？绑定期间会随下一轮同步变成云端墓碑，之后可在「云端账号 → 已删除」里恢复。`
-          : `确认删除「${accountLabel(a.name, a.phone)}」？`;
+      const body = brokerStatus?.bound
+        ? `确认从本机列表删除「${accountLabel(a.name, a.phone)}」？只移除本机这份，云端池不受影响；云端账号请在「云端账号」弹窗中删除。`
+        : `确认删除「${accountLabel(a.name, a.phone)}」？`;
       const ok = await askConfirm({
         title: "删除账号",
         body,
@@ -448,7 +468,7 @@ export default function App() {
       try {
         await removeAccount(a.id);
         setAccounts((l) => l.filter((x) => x.id !== a.id));
-        showToast({ kind: "ok", text: `已删除 ${accountLabel(a.name, a.phone)}` });
+        showToast({ kind: "ok", text: `已从本机删除 ${accountLabel(a.name, a.phone)}` });
       } catch (e) {
         showToast({ kind: "err", text: "删除失败：" + String(e) });
       }
@@ -473,7 +493,8 @@ export default function App() {
       if (!ok) return null;
       try {
         const snap = await brokerDeleteCloudAccount(key);
-        setAccounts((l) => l.filter((x) => accountKey(x) !== key));
+        // 以后端清理后的真实本机列表为准（云端页删除按同身份清副本，云 → 主跟随）
+        await load();
         showToast({ kind: "ok", text: `已从云端池删除 ${label}` });
         return snap;
       } catch (e) {
@@ -481,7 +502,7 @@ export default function App() {
         return null;
       }
     },
-    [askConfirm, showToast]
+    [askConfirm, load, showToast]
   );
 
   // 批量导入：后端按「手机号或 token」识别已有账号并合并补全凭证，不会产生重复条目

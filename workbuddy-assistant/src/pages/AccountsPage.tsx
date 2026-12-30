@@ -47,6 +47,25 @@ import {
   IconShield,
 } from "../components/Icons";
 
+/**
+ * 账号名称旁「本地登录 / 云端」徽标的判定模式（**只改展示，不影响续签归属**）：
+ *
+ * - `bound-local`：token 绑定的设备 ID 非空且等于本机设备 ID → 绿色「本地登录」；
+ * - `bound-other`：token 绑定的设备 ID 非空且不等于本机设备 ID（且本机 ID 已读到）→ 「云端」；
+ * - `fallback`：未查到非空绑定（null）、未查完或本机设备 ID 缺失 → 回退原 `origin` 标签。
+ */
+export function badgeModeOf(a: Account): "bound-local" | "bound-other" | "fallback" {
+  const bound = a.bound_device_id?.trim() || "";
+  const local = a.local_device_id?.trim() || "";
+  if (!bound || !local) return "fallback";
+  return bound === local ? "bound-local" : "bound-other";
+}
+
+function shortDeviceId(id?: string | null): string {
+  const s = (id || "").trim();
+  return s.length > 8 ? `${s.slice(0, 8)}…` : s;
+}
+
 /** 账号签到状态 → 状态圆点文案（圆点本身的视觉由 common 的 StatusDot 统一提供） */
 const STATUS_LABEL: Record<SignState, string> = {
   signing: "签到中",
@@ -62,9 +81,9 @@ const STATUS_LABEL: Record<SignState, string> = {
  * 账号的**凭证**没有编辑入口：一律来自页头「添加账号」（本机登录文件或 OAuth），
  * 避免手工粘贴 token 出错。
  *
- * 主表放三类账号：本机登录 / 云端副本 / 手动导入；主表里的删除只动本机这一份
- * （删云端副本不会动云端池）。云端池本身在池栏的「云端账号」弹窗里看：
- * 逻辑删除与恢复只有**续签设备**能做，其他设备只能查看。
+ * 主表放三类账号：本机登录 / 云端副本 / 手动导入；**主表里的删除无论什么来源都只动
+ * 本机这一份，绝不影响云端池**。云端池本身的删除 / 恢复只在池栏的「云端账号」弹窗里进行，
+ * 且只有当前续签设备能做，其他设备只能查看。
  */
 export function AccountsPage({
   accounts,
@@ -320,6 +339,7 @@ export function AccountsPage({
               // 快过期汇总：最早到期的**未过期**包还有几天、挂着多少积分（已过期的旧包跳过）
               const soon = soonestExpiry(book, a.id);
               const tok = tokenCountdown(a.expires_at);
+              const bmode = badgeModeOf(a);
               return (
                 <tr key={a.id}>
                   <td>
@@ -327,7 +347,31 @@ export function AccountsPage({
                       name={a.name}
                       phone={a.phone}
                       badge={
-                        a.origin === "cloud" ? (
+                        bmode === "bound-local" ? (
+                          <>
+                            <span
+                              className="badge badge-ok"
+                              title={`token 绑定本机设备（${shortDeviceId(a.bound_device_id)}）：本机登录凭证`}
+                            >
+                              本地登录
+                            </span>
+                            {a.on_cloud && (
+                              <span
+                                className="badge badge-idle"
+                                title="已上传云端池：其他机器可同步使用"
+                              >
+                                云端
+                              </span>
+                            )}
+                          </>
+                        ) : bmode === "bound-other" ? (
+                          <span
+                            className="badge badge-idle"
+                            title={`token 绑定其它设备（${shortDeviceId(a.bound_device_id)}），非本机设备登录`}
+                          >
+                            云端
+                          </span>
+                        ) : a.origin === "cloud" ? (
                           <span
                             className="badge badge-idle"
                             title="云端副本：这里的删除只移除本机这一份，云端池在「云端账号」里管理"
@@ -442,11 +486,7 @@ export function AccountsPage({
                       </button>
                       <button
                         className="icon-btn icon-danger"
-                        title={
-                          a.origin === "cloud"
-                            ? "删除本机副本（云端池不受影响）"
-                            : "删除账号"
-                        }
+                        title="从本机列表删除（不影响云端池）"
                         onClick={() => onRemove(a)}
                       >
                         <IconTrash size={16} />

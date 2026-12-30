@@ -224,6 +224,8 @@ mod tests {
             credits: None,
             origin: "local",
             on_cloud: false,
+            bound_device_id: None,
+            local_device_id: None,
         }
     }
 

@@ -78,6 +78,25 @@ pub(crate) fn token_subject(token: &str) -> Option<String> {
 ///
 /// 比 `exp` 可靠：被顶掉的死票往往把 `exp` 声明得更晚（实测 09-28 那张 `exp` 11-22，
 /// 反而比 10-24 换到的新票 11-21 更晚）—— 拿 `exp` 比新旧，死票会被判成「更新」。
+/// JWT `preferred_username` 里的完整手机号（打码号不认：必须是不含 `*` 的纯数字）。
+///
+/// 客户端 OAuth/接口返回的 `phoneNumber` 常是打码号（`173****6803`），但每张 WorkBuddy
+/// JWT 的 `preferred_username` 都写着完整 11 位手机号 —— 它是跨机池 key 不被打码分裂的锚点。
+pub(crate) fn token_full_phone(token: &str) -> Option<String> {
+    let v = token_claim(token, "preferred_username")?;
+    let s = v.as_str()?.trim();
+    (!s.is_empty()
+        && s.len() >= 6
+        && !s.contains('*')
+        && s.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| s.to_string())
+}
+
+/// 签到记录是否代表「这张票被官方网关 401 拒绝」（含 APISIX 返回 HTML 401 的形态）。
+pub(crate) fn checkin_auth_rejected(rec: &crate::accounts::CheckinRecord) -> bool {
+    !rec.success && (rec.code == Some(401) || rec.message.starts_with("HTTP 401"))
+}
+
 pub(crate) fn token_issued_at(token: &str) -> Option<i64> {
     let v = token_claim(token, "iat")?;
     v.as_i64()
@@ -377,27 +396,18 @@ pub struct ResourceView {
     /// 逐包明细；响应里解析不到任何包时为空
     pub packages: Vec<PkgView>,
     /// 这一轮官方接口**亲自拒绝了这张票**（HTTP 401）—— 活性证据，
-    /// 供 `apply_liveness` 回写账号、`broker::adopt` 的失效抢救规则消费。
+    /// 由调用方收集后统一交 `broker::apply_token_rejections` 与云端票核对后再判死。
     pub auth_rejected: bool,
 }
 
-/// 把这一轮的**活性结论**回写到账号上：额度接口 401 → 记 `invalidated_at`；
-/// 成功解析出积分 → 清除。返回是否有变化（调用方把它当落盘的「脏」信号）。
+/// 把这一轮的**活性结论**回写到账号上：成功解析出积分 → 清除 `invalidated_at`。
+/// 返回是否有变化（调用方把它当落盘的「脏」信号）。
 ///
-/// 清除必须以「真的读到积分」为准 —— 网络/解析失败（`auth_rejected == false` 且读不到）
-/// 既不记也不清，「不知道」不下结论。`broker::adopt` 的失效抢救规则消费这个标记：
-/// 本机已判死 + 池里那份与本地不同 → 无条件换血（2026-10-08「本地死票锁死」事故的主修）。
+/// 401 **不在此直接写死标或上报**：绑池时必须先把本地票与云端票比对一致才标死（云端已换新票时，
+/// 本机旧票的 401 不代表账号死亡）。由调用方收集 `auth_rejected` 的 token 交给
+/// `broker::apply_token_rejections` 统一处理。
+/// 清除仍以「真的读到积分」为准 —— 网络/解析失败（`auth_rejected == false` 且读不到）「不知道」不下结论。
 pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
-    if view.auth_rejected {
-        // 官方亲自 401：这张票在哪个绑池机器上都不能再用了 —— 异步上报云端判死
-        // （未绑定 / 上报失败都静默；本机标死照旧生效，下轮整池同步会把标记带上去）。
-        crate::broker::report_invalid_token_bg(&account.token);
-        if account.invalidated_at.is_none() {
-            account.invalidated_at = Some(chrono::Utc::now().timestamp_millis());
-            return true;
-        }
-        return false;
-    }
     if view.credits.is_some() && account.invalidated_at.is_some() {
         account.invalidated_at = None;
         return true;

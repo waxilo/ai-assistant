@@ -679,6 +679,106 @@ function reconcileInvalidation(items, existingByKey) {
   });
 }
 
+/** 读 JWT 载荷（非 JWT / 解析失败一律 null，不影响其它客户端类型）。 */
+function jwtPayload(token) {
+  const part = str(token).split(".")[1];
+  if (!part) return null;
+  try {
+    return JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function tokenIat(token) {
+  const v = Number(jwtPayload(token)?.iat);
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function tokenSub(token) {
+  const s = jwtPayload(token)?.sub;
+  return typeof s === "string" && s.trim() ? s.trim() : "";
+}
+
+/**
+ * 同身份归并到已有活行的 key（2026-12-30）：
+ * 客户端的 key 可能是打码手机号（`173****6803`），库里活行是完整手机号（`17382176803`），
+ * 或者反过来。不归并的话同一账号会在池里留下两个 key、互相漏项标删，墓碑/聚合反复抖动。
+ * 判据：JWT `sub` 相同（精确锚点），或手机号同身份且至少一侧带 `*`（打码兜底）。
+ * 两个完整手机号不同绝不归并（可能是改号，各自独立）。
+ */
+function sameLiveIdentity(item, old) {
+  if (item.key === old.key) return true;
+  const si = tokenSub(item.access_token);
+  const so = tokenSub(old.access_token);
+  if (si && so) return si === so;
+  const pi = str(item.phone);
+  const po = str(old.phone);
+  return (
+    Boolean(pi && po && (pi.includes("*") || po.includes("*"))) &&
+    samePhoneIdentity(pi, po)
+  );
+}
+
+/** 把提交条目归并到同身份的已有活行上（保留活行 key，手机号/昵称取更完整的那份），并按 key 去重。 */
+export function aggregateOntoLive(items, liveRows) {
+  const byKey = new Map();
+  for (const raw of items) {
+    let item = raw;
+    const old = liveRows.find((row) => row.key !== raw.key && sameLiveIdentity(raw, row));
+    // 完整 key 不往打码 key 上并：保留完整 key，打码旧行作为漏项墓碑由 aggregateStaleTombs 收走。
+    const adoptOldKey = old && (raw.key.includes("*") || !old.key.includes("*"));
+    if (old) {
+      const merged = { ...item, key: adoptOldKey ? old.key : raw.key };
+      if (str(merged.phone).includes("*") && str(old.phone) && !str(old.phone).includes("*")) {
+        merged.phone = str(old.phone);
+      }
+      if (str(merged.name).includes("*") && str(old.name) && !str(old.name).includes("*")) {
+        merged.name = str(old.name);
+      }
+      item = merged;
+    }
+    byKey.set(item.key, item);
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * 活票 token 只前进、不回滚（2026-12-30）：
+ * 池里活行未被 401 判死时，提交另一张 `iat` **更早**的旧票一律拒绝覆盖它的
+ * `access_token / refresh_token / expires_at / rt_expires_at`（元数据字段照常合并）。
+ *
+ * 为什么放在服务端：旧客户端（或没升级的机器）曾按「本地登录优先」无条件把自己的旧票
+ * PUT 回池里，把别的机器刚续出来的新链盖掉；被顶掉的旧 AT 在官方网关立刻 401、旧 RT 再签
+ * 还会触发凭证重放保护吊销整条会话。在服务端按 JWT `iat` 单向收敛后，任何版本的客户端
+ * 都不能把一条活着的链倒退回去。
+ * 判死行的救场不在此限制（交给 `reconcileInvalidation`：不同 token 的活票可覆盖死行）。
+ */
+export function reconcileTokenFreshness(items, existingByKey, liveRows) {
+  return items.map((item) => {
+    const oldByKey = existingByKey.get(item.key);
+    const old =
+      oldByKey && oldByKey.deleted_at === null
+        ? oldByKey
+        : liveRows.find((row) => row.key !== item.key && sameLiveIdentity(item, row));
+    if (!old || old.deleted_at !== null || old.invalidated_at != null) return item;
+    if (str(item.access_token) === str(old.access_token)) return item;
+    const itemIat = tokenIat(item.access_token);
+    const oldIat = tokenIat(old.access_token);
+    if (itemIat !== null && oldIat !== null && itemIat < oldIat) {
+      return {
+        ...item,
+        access_token: old.access_token,
+        refresh_token: old.refresh_token,
+        expires_at: old.expires_at,
+        rt_expires_at: old.rt_expires_at,
+        invalidated_at: old.invalidated_at,
+      };
+    }
+    return item;
+  });
+}
+
 /**
  * 设备私钥对账：**提交没带私钥时，继承库里该 key 已有的非空私钥**。
  *
@@ -735,26 +835,50 @@ export async function commitPool(db, uuid, actor, version, rawItems, revive, at)
       .run();
     if (changes(res) !== 1) return null; // 事务里什么都没写，commit / rollback 等价
 
-    // 提交前已是墓碑的条目：这一步必须在标删活条目**之前**读，
-    // 否则本轮没出现的条目也会被算进来、连累了同一账号换了 key 的条目。
-    const { results } = await tx
-      .prepare(`SELECT ${ITEM_COLUMNS} FROM pool_items WHERE pool_uuid = ? AND deleted_at IS NOT NULL`)
-      .bind(uuid)
-      .all();
-    const tombs = results.map(itemFromRow);
-    const tombstoned = new Set(tombs.map((t) => t.key));
-    const keep = aggregateOntoTombs(
-      items.filter((i) => !tombstoned.has(i.key) || reviveSet.has(i.key)),
-      tombs
-    );
-    // 判死标记必须与库里旧行对账：同票不能洗白、不同票可覆盖、死票不能顶活票。
     // 读全部旧行（含墓碑）：同一事务内、CAS 已拿到池行锁，结论不会被并发提交打穿。
-    const { results: oldRows } = await tx
+    // 提交前已是墓碑的条目必须在标删活条目之前确定，否则本轮没出现的活条目会被误算成墓碑。
+    const { results: allRows } = await tx
       .prepare(`SELECT ${ITEM_COLUMNS} FROM pool_items WHERE pool_uuid = ?`)
       .bind(uuid)
       .all();
-    const existingByKey = new Map(oldRows.map((row) => [row.item_key, itemFromRow(row)]));
-    const prepared = reconcileDeviceKeys(reconcileInvalidation(keep, existingByKey), existingByKey);
+    const existing = allRows.map(itemFromRow);
+    const tombs = existing.filter((i) => i.deleted_at !== null);
+    const liveRows = existing.filter((i) => i.deleted_at === null);
+    const existingByKey = new Map(existing.map((i) => [i.key, i]));
+    const tombstoned = new Set(tombs.map((t) => t.key));
+    // 墓碑粘性分两层：
+    // 1) key 与墓碑相同：未在 revive 点名墓碑 key 一律不复活（原有铁律）；
+    // 2) key 与墓碑不同但同身份（JWT sub 相同 / 手机号同身份）：
+    //    - revive 点名墓碑 key 或本条 key → 放行（客户端本地新票覆盖墓碑）；
+    //    - 两边 JWT iat 都可读且提交 iat <= 墓碑 iat → 旧副本旧票，拦截，防跨 key 绕过墓碑；
+    //    - iat 更新（重新登录的新票）或 iat 读不出（非 JWT 客户端）→ 放行给 aggregateOntoTombs 归并覆盖。
+    const sameTombIdentity = (i, t) => {
+      if (t.key === i.key) return true;
+      const subI = tokenSub(i.access_token);
+      const subT = tokenSub(t.access_token);
+      if (subI && subT) return subI === subT;
+      return samePhoneIdentity(i.phone, t.phone);
+    };
+    const tombAllowed = (i) => {
+      if (tombstoned.has(i.key)) return reviveSet.has(i.key);
+      const hit = tombs.filter((t) => sameTombIdentity(i, t));
+      if (!hit.length || reviveSet.has(i.key) || hit.some((t) => reviveSet.has(t.key))) return true;
+      const iIat = tokenIat(i.access_token);
+      if (iIat === null) return true;
+      return !hit.some((t) => {
+        const tIat = tokenIat(t.access_token);
+        return tIat !== null && iIat <= tIat;
+      });
+    };
+    // 先处理「墓碑点名复活」，再把同身份的不同 key 归并到已有活行 key 上，
+    // 避免打码/完整手机号在同一池里各留一行互相顶。
+    const keep = aggregateOntoLive(
+      aggregateOntoTombs(items.filter(tombAllowed), tombs),
+      liveRows
+    );
+    // 三道对账（顺序不能乱）：先拦活票回滚，再对账判死标记，最后继承未携带的设备私钥。
+    const fresh = reconcileTokenFreshness(keep, existingByKey, liveRows);
+    const prepared = reconcileDeviceKeys(reconcileInvalidation(fresh, existingByKey), existingByKey);
 
     await tx
       .prepare("UPDATE pool_items SET deleted_at = ? WHERE pool_uuid = ? AND deleted_at IS NULL")
@@ -779,6 +903,15 @@ export async function commitPool(db, uuid, actor, version, rawItems, revive, at)
     return { kind: "ok", version: version + 1, count: result.count, ignored: result.ignored };
   }
 
+  // CAS 没成但闸还在自己手里（典型：租约期间别的机器改了池版本）——当场把自己这把
+  // 废闸放掉，否则提交失败后这把没人再用的锁还会空占租约期（默认 180 秒），卡死整池同步。
+  await db
+    .prepare(
+      "UPDATE pools SET lease_owner = NULL, lease_until = 0, updated_at = ? " +
+        "WHERE uuid = ? AND lease_owner = ?"
+    )
+    .bind(at, uuid, actor)
+    .run();
   const row = await db
     .prepare("SELECT version, lease_owner FROM pools WHERE uuid = ?")
     .bind(uuid)
@@ -796,21 +929,29 @@ export async function commitPool(db, uuid, actor, version, rawItems, revive, at)
 }
 
 /**
- * 放弃 + 记冷却。
- *
- * 不要求闸还在自己手里：凭证真死的时候，需要的是**所有人都停手**，
- * 而不是让持有闸的那台机器继续敲同一条已死的链。
+ * 放弃 + 释放闸。`cooldownMs > 0` 时记全池冷却（凭证真死需要所有人都停手）；
+ * `cooldownMs = 0` 时**只释放租约、不动 `retry_after`**（给 CAS 冲突 / 正常提前结束用，
+ * 不把别人的冷却抹掉，也不无缘无故让全池停 5 分钟）。
  */
 export async function abortPool(db, uuid, note, at, cooldownMs) {
-  const retryAfter = at + cooldownMs;
   const res = await db
     .prepare(
-      "UPDATE pools SET lease_owner = NULL, lease_until = 0, retry_after = ?, updated_at = ? WHERE uuid = ?"
+      cooldownMs > 0
+        ? "UPDATE pools SET lease_owner = NULL, lease_until = 0, retry_after = ?, updated_at = ? WHERE uuid = ?"
+        : "UPDATE pools SET lease_owner = NULL, lease_until = 0, updated_at = ? WHERE uuid = ?"
     )
-    .bind(retryAfter, at, uuid)
+    .bind(...(cooldownMs > 0 ? [at + cooldownMs, at, uuid] : [at, uuid]))
     .run();
   if (changes(res) !== 1) return { kind: "gone" };
-  await logEvent(db, uuid, "aborted", null, note ?? `冷却到 ${retryAfter}`, at);
+  const retryAfter = cooldownMs > 0 ? at + cooldownMs : 0;
+  await logEvent(
+    db,
+    uuid,
+    cooldownMs > 0 ? "aborted" : "released",
+    null,
+    note ?? (cooldownMs > 0 ? `冷却到 ${retryAfter}` : "释放租约（无冷却）"),
+    at
+  );
   return { kind: "ok", retry_after: retryAfter };
 }
 
@@ -829,12 +970,13 @@ export async function deletePool(db, uuid, actor, at) {
 
 /**
  * 任一客户端拿某张云端 token 收到 HTTP 401 后上报：把池里**当前仍是这张 token** 的条目
- * 标成不可用（`invalidated_at = at`），并以 CAS 同款的池行锁顺序串行化。
+ * 标成不可用（`invalidated_at = at`），并锁池行与 `commitPool` 串行化。
  *
  * - 按 **access_token 精确匹配**，不按 key：key 会因手机号补齐 / 改名漂移，出 401 的就是这张票本身；
  * - 若池里早换成了别的 token（`matched === 0`）=> 什么都不改（不能误伤新票）；
- * - 幂等：重复上报同一张已判死的票 `marked === 0`，不再推进版本号；
- * - 标记变化时 `pools.version + 1`：让正在租约里的旧副本提交 CAS 失败，避免拿旧快照盖回来。
+ * - 幂等：重复上报同一张已判死的票 `marked === 0`，不再写判死时间；
+ * - **不推进 `pools.version`**（2026-12-30 改）：判死保护与版本号无关 —— `commitPool` 在事务内
+ *   会对照最新 `invalidated_at`（同票洗不白），顶版本号只会让正持闸的机器 CAS 失败、白白卡死租约期。
  */
 export async function invalidateToken(db, uuid, token, actor, at) {
   const res = await db.transaction(async (tx) => {
@@ -858,14 +1000,7 @@ export async function invalidateToken(db, uuid, token, actor, at) {
       .bind(at, uuid, token)
       .run();
     const marked = changes(upd);
-    let version = Number(pool.version);
-    if (marked > 0) {
-      await tx
-        .prepare("UPDATE pools SET version = version + 1, updated_at = ? WHERE uuid = ?")
-        .bind(at, uuid)
-        .run();
-      version += 1;
-    }
+    const version = Number(pool.version);
     return { kind: "ok", matched, marked, version };
   });
   if (res.kind === "gone") return res;
@@ -1039,11 +1174,12 @@ export async function handle(request, env) {
     });
   }
 
-  // POST /v1/pool/:uuid/abort
+  // POST /v1/pool/:uuid/abort  body.cooldown === false → 只放闸不记冷却（兼容老客户端不带此字段）
   if (tail === "abort" && seg.length === 4) {
     if (method !== "POST") return json({ error: "method_not_allowed" }, 405);
     const body = (await readJson(request)) ?? {};
-    const r = await abortPool(db, uuid, str(body.note) || null, at, cooldownMs);
+    const msCooldown = body.cooldown === false ? 0 : cooldownMs;
+    const r = await abortPool(db, uuid, str(body.note) || null, at, msCooldown);
     if (r.kind === "gone") return json({ error: "gone", now: at }, 404);
     return json({ ok: true, retry_after: r.retry_after, now: at });
   }

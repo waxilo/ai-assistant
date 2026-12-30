@@ -115,8 +115,9 @@ pub async fn update_accelerated<R: Runtime>(
     let mut emit = |e: AccelEvent| {
         let _ = on_event.send(e);
     };
-    // 手动路径没有安装前的额外动作：进度条本身就说明了「马上要装」。
-    accelerated_install(&update, &mut emit, || {}).await
+    // 手动与自动路径一样：安装前记录主窗口是否在后台，重启后据此恢复显隐。
+    let app = webview.app_handle().clone();
+    accelerated_install(&update, &mut emit, || crate::tray::note_restart_window_state(&app)).await
 }
 
 /// 加速下载 + 验签 + 安装。**手动更新与静默更新共用这一条链路**。

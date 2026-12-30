@@ -23,6 +23,9 @@ import type {
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
 
+/** 后端 token 绑定设备查询完成后发出的事件（空载荷，收到后重拉 listAccounts） */
+export const DEVICE_UPDATED_EVENT = "account-device-updated";
+
 /**
  * 批量导入账号（「添加账号」的本机读取与浏览器登录共用）。
  * 已存在的账号（手机号或 token 相同）会被合并补全凭证，不会产生重复条目。

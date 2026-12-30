@@ -49,6 +49,13 @@ export interface Account {
    * 界面同时显示「本地登录」+「云端」两个标签。
    */
   on_cloud?: boolean;
+  /**
+   * token 在服务端绑定的设备 ID（后端投影，不落盘）。
+   * 只有查到非空绑定才有值；未绑定 / 未查到 / 查询失败均为 null 或缺省，标签回退 `origin`。
+   */
+  bound_device_id?: string | null;
+  /** 本机设备 ID（后端读 `~/.workbuddy/device-id` 投影），用来与 `bound_device_id` 比对 */
+  local_device_id?: string | null;
 }
 
 export interface Settings {
