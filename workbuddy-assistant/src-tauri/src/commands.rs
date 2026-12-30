@@ -1195,8 +1195,11 @@ pub(crate) fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Comm
 
 #[cfg(not(target_os = "windows"))]
 fn process_pids(pattern: &str) -> Vec<u32> {
+    let me = std::process::id();
     std::process::Command::new("pgrep")
         .args(["-f", pattern])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1204,6 +1207,7 @@ fn process_pids(pattern: &str) -> Vec<u32> {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .filter_map(|l| l.trim().parse().ok())
+                .filter(|pid| *pid != me)
                 .collect()
         })
         .unwrap_or_default()
@@ -1230,37 +1234,41 @@ fn workbuddy_running() -> bool {
     process_matches(WORKBUDDY_MAIN_PATTERN)
 }
 
-/// 等到匹配进程全部消失；超时返回 false（剩余进程数用于报错信息）
+/// 等到给定多组 pattern 的匹配进程全部消失；超时返回 false
 #[cfg(not(target_os = "windows"))]
-fn wait_processes_gone(pattern: &str, deadline: std::time::Instant) -> usize {
+fn wait_processes_gone(patterns: &[&str], deadline: std::time::Instant) -> bool {
     loop {
-        let left = process_pids(pattern).len();
-        if left == 0 || std::time::Instant::now() >= deadline {
-            return left;
+        let left: usize = patterns.iter().map(|p| process_pids(p).len()).sum();
+        if left == 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
+/// 向匹配进程发送信号（`sig` 为空串表示默认 SIGTERM）；已自行退出的进程报错忽略。
 #[cfg(not(target_os = "windows"))]
-fn kill_processes(pattern: &str) -> usize {
-    let pids = process_pids(pattern);
-    let n = pids.len();
-    if n == 0 {
-        return 0;
+fn signal_processes(patterns: &[&str], sig: &str) {
+    let mut pids: Vec<u32> = patterns.iter().flat_map(|p| process_pids(p)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = std::process::Command::new("kill");
+    if !sig.is_empty() {
+        cmd.arg(sig);
     }
     let args: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
-    // TERM 先礼后兵：TERM 等 3 秒，还在就 KILL
-    let _ = std::process::Command::new("kill").args(&args).output();
-    if wait_processes_gone(pattern, std::time::Instant::now() + std::time::Duration::from_secs(3)) == 0 {
-        return n;
-    }
-    let _ = std::process::Command::new("kill")
-        .args(["-9"])
+    let _ = cmd
         .args(&args)
-        .output();
-    let _ = wait_processes_gone(pattern, std::time::Instant::now() + std::time::Duration::from_secs(3));
-    n
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(target_os = "windows")]
@@ -1330,27 +1338,43 @@ fn kill_wb_cli_hosts() -> usize {
     pids.len()
 }
 
+/// macOS 重启客户端必须走信号而非 AppleScript 优雅退出（2026-12-30 实测定型）：
+///
+/// 旧实现 `osascript -e 'tell application "WorkBuddy" to quit'` 在本机实测稳定 15s 超时：
+/// - WorkBuddy 的 `onBeforeQuit` 会 `e.preventDefault()`，并依次弹「活动任务退出确认」
+///   （`promptActiveTasksQuitConfirmation`）与「文档预览退出确认」弹窗，用户不点确认
+///   进程一步不退；SIGTERM 虽也会触发 `before-quit`，但 3 秒宽限后会被 SIGKILL 兜住。
+/// - `osascript` 用 `.output()` 同步等回复，一旦撞上 TCC「自动化控制」授权弹窗或上游
+///   卡死，最坏阻塞到 AppleEvent 默认超时（60s），超过外层 15s 等待窗口。
+/// - 桌面端退出后 daemon / sidecar 未必同步退出，单独留 15s 干等也会误报超时。
+///
+/// 用户在前端确认框里已同意「重启会关闭客户端、请先保存未提交输入」。这里统一对
+/// 主进程/sidecar/daemon（`WORKBUDDY_CORE_PATTERN`）与长驻 CLI host 一起：
+/// SIGTERM 3 秒自退窗口 → 未退的 SIGKILL → 再等 5 秒确认消失（`pgrep` 自动排除僵尸）。
+/// 返回值仍是「终止的长驻 CLI host 数」，供接管日志原样引用。
 #[cfg(not(target_os = "windows"))]
 fn quit_workbuddy_and_wait() -> Result<usize, String> {
-    let quit = std::process::Command::new("osascript")
-        .args(["-e", "tell application \"WorkBuddy\" to quit"])
-        .output()
-        .map_err(|e| format!("执行 AppleScript 失败：{e}"))?;
-    if !quit.status.success() {
-        return Err(format!(
-            "WorkBuddy 未能正常退出：{}",
-            String::from_utf8_lossy(&quit.stderr).trim()
-        ));
+    const PATTERNS: &[&str] = &[WORKBUDDY_CORE_PATTERN, WORKBUDDY_CLI_HOST_PATTERN];
+    let hosts_killed = process_pids(WORKBUDDY_CLI_HOST_PATTERN).len();
+
+    signal_processes(PATTERNS, "");
+    if wait_processes_gone(PATTERNS, std::time::Instant::now() + std::time::Duration::from_secs(3)) {
+        return Ok(hosts_killed);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let left = wait_processes_gone(WORKBUDDY_CORE_PATTERN, deadline);
-    if left > 0 {
-        return Err("等待 WorkBuddy 退出超时；接管状态未改变。".into());
+
+    signal_processes(PATTERNS, "-9");
+    if wait_processes_gone(PATTERNS, std::time::Instant::now() + std::time::Duration::from_secs(5)) {
+        return Ok(hosts_killed);
     }
-    // 桌面端已退出，但长驻 CLI host 会被孤儿化继续存活——必须显式收割，
-    // 否则它带着旧的环境变量继续服务对话，接管开关对它永远不生效。
-    let hosts_killed = kill_processes(WORKBUDDY_CLI_HOST_PATTERN);
-    Ok(hosts_killed)
+
+    let mut remaining: Vec<u32> = PATTERNS.iter().flat_map(|p| process_pids(p)).collect();
+    remaining.sort_unstable();
+    remaining.dedup();
+    let ids: Vec<String> = remaining.iter().map(u32::to_string).collect();
+    Err(format!(
+        "强制结束后 WorkBuddy 仍有进程未退出（PID {}），接管状态未改变。",
+        ids.join(", ")
+    ))
 }
 
 /// 客户端启动器与安装根的发现已统一收进 [`crate::install`] —— 重启客户端
@@ -1368,10 +1392,16 @@ fn open_workbuddy() -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 fn open_workbuddy() -> Result<(), String> {
-    let status = std::process::Command::new("open")
-        .args(["-a", "WorkBuddy"])
-        .status()
-        .map_err(|e| format!("启动 WorkBuddy 失败：{e}"))?;
+    // 优先按显式 bundle 路径拉起，避免机器上有同名副本时 `open -a` 拉错；
+    // 非默认安装位置再退回 LaunchServices 按 bundle id 解析。
+    let bundle = std::path::Path::new("/Applications/WorkBuddy.app");
+    let mut cmd = std::process::Command::new("open");
+    if bundle.is_dir() {
+        cmd.arg(bundle.as_os_str());
+    } else {
+        cmd.args(["-b", "com.tencent.workbuddy.mac"]);
+    }
+    let status = cmd.status().map_err(|e| format!("启动 WorkBuddy 失败：{e}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -2205,6 +2235,31 @@ mod tests {
         ));
         assert!(!re.is_match(
             "/Applications/WorkBuddy.app/Contents/MacOS/Electron --type=renderer"
+        ));
+    }
+
+    /// 桌面核心进程 pattern 必须覆盖主进程、daemon、sidecar 三种由 `MacOS/Electron`
+    /// 拉起的形态，同时绝不匹配 Frameworks 下的 Helper 或自家 WorkBuddyAssistant；
+    /// 「是否在跑」用的 `WORKBUDDY_MAIN_PATTERN` 则只认无额外参数的主进程。
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn core_and_main_patterns_separate_desktop_from_helpers() {
+        let core = regex::Regex::new(WORKBUDDY_CORE_PATTERN).unwrap();
+        let main = regex::Regex::new(WORKBUDDY_MAIN_PATTERN).unwrap();
+
+        let main_argv = "/Applications/WorkBuddy.app/Contents/MacOS/Electron";
+        let daemon_argv = "/Applications/WorkBuddy.app/Contents/MacOS/Electron --disable-warning=ExperimentalWarning /Applications/WorkBuddy.app/Contents/Resources/app.asar/main/daemon-app-server-entry.js --stdio";
+        let sidecar_argv = "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar/main/sidecar-entry.js --token abc";
+
+        assert!(core.is_match(main_argv) && main.is_match(main_argv));
+        assert!(core.is_match(daemon_argv) && !main.is_match(daemon_argv));
+        assert!(core.is_match(sidecar_argv) && !main.is_match(sidecar_argv));
+
+        assert!(!core.is_match(
+            "/Applications/WorkBuddy.app/Contents/Frameworks/WorkBuddy Helper (Renderer).app/Contents/MacOS/WorkBuddy Helper (Renderer) --type=renderer"
+        ));
+        assert!(!core.is_match(
+            "/Applications/WorkBuddyAssistant.app/Contents/MacOS/workbuddy-assistant"
         ));
     }
 
