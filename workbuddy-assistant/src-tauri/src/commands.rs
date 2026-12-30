@@ -1540,7 +1540,12 @@ fn wait_for_takeover(home: &std::path::Path, dir: &std::path::Path, port: u16) -
     }
 }
 
+/// 拓扑变更（开启/关闭/换端口）全局串行锁：前端开关、托盘、`net_restore`、退出清理
+/// 都可能调用 `apply_settings_inner`，并发进入会互相覆盖 settings、交错重启 WorkBuddy。
+static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Result<Settings, String> {
+    let _topo_guard = TOPOLOGY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = data_dir(app);
     let home = dirs::home_dir().ok_or_else(|| "无法定位家目录".to_string())?;
     let old = accounts::load_settings(&dir);
@@ -1575,26 +1580,38 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
             }
         }
         (true, false) => {
-            let note = was_running.then_some("已重启 WorkBuddy 清除长驻 CLI host 环境");
-            crate::stealth::uninstall_with_note(&home, &dir, note)?;
-            if was_running {
-                if let Err(e) = quit_workbuddy_and_wait() {
-                    let _ = crate::stealth::install(&home, &dir, old.proxy_port);
-                    return Err(e);
-                }
+            // 顺序是不变量（2026-12-30「关了接管/接管后无网络」事故）：
+            // 1) 先把 `proxy_enabled=false` 落盘 —— watcher 每次事件都读它，监督线程
+            //    每 500ms 轮询它，落盘后它们才会停止把配置/补丁写回反代地址。
+            // 2) 等监督线程跑完它那一轮 disabled 清理并 `mark_cleared()`（APPLIED_PORT
+            //    在 false 期间单向归零，绝不会再被置非 0），杜绝 restore 与 sync 交错
+            //    （事故现场曾出现 3ms 内「已还原 → 已接管 → 已还原」）。
+            // 3) 兜底清理全部配置层后，退出并重启 WorkBuddy。绝不在补丁未还原、
+            //    8787 监听正在撤除的窗口里拉起 WorkBuddy —— 否则客户端缓存了回环地址，
+            //    反代一停，发消息全部打到死端口（报「无网络」）。
+            accounts::save_settings(&dir, &next).map_err(|e| e.to_string())?;
+            crate::stealth::uninstall(&home, &dir)?;
+            let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+            while crate::client_patch::applied_port() != 0
+                && std::time::Instant::now() < settle_deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if let Err(e) = accounts::save_settings(&dir, &next) {
-                let _ = crate::stealth::install(&home, &dir, old.proxy_port);
-                if was_running {
-                    let _ = open_workbuddy();
-                }
-                return Err(e.to_string());
-            }
-            // 必须在开关落盘之后还原：监督线程看到「已关闭」才会停止心跳重打，
-            // 否则刚还原的 chunk 会被下一轮心跳（每 5s）按旧端口重新打回去。
             crate::proxy::restore_client_patch(&dir);
             if was_running {
+                if let Err(e) = quit_workbuddy_and_wait() {
+                    let rb = rollback_note(accounts::save_settings(&dir, &old));
+                    let _ = crate::stealth::install(&home, &dir, old.proxy_port);
+                    let _ = open_workbuddy();
+                    let _ = wait_for_takeover(&home, &dir, old.proxy_port);
+                    return Err(format!("{e}（已尝试回滚原接管状态）{rb}"));
+                }
                 open_workbuddy()?;
+                crate::stealth::journal_append(
+                    &dir,
+                    "restart_workbuddy",
+                    "WorkBuddy 已重启；关闭后对话恢复直连（端点与地址补丁均已还原落定）",
+                );
             }
         }
         (true, true) => {

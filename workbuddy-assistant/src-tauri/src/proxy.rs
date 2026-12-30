@@ -525,6 +525,9 @@ pub fn spawn(app: tauri::AppHandle) {
                     // 死端口 —— 「关了接管还一直连接失败」就是这个形态。
                     restore_client_patch(&dir);
                     client.forget();
+                    // 通知 `apply_settings_inner` 关闭分支：本轮 disabled 清理已落定，
+                    // 此后在 `proxy_enabled=false` 期间不会再碰 client 补丁，可安全重启客户端。
+                    crate::client_patch::mark_cleared();
                     disabled_cleaned = true;
                 }
                 std::thread::sleep(Duration::from_millis(500));

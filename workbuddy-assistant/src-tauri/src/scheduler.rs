@@ -101,13 +101,8 @@ pub(crate) struct ScheduleState {
     /// 所以每天最多一条。先落盘再推送：推送失败也不该让同一份简报反复重推。
     #[serde(default)]
     last_briefing_push_date: Option<String>,
-    /// 最后一次**成功完成**静默更新的日期（`YYYY-MM-DD`：装完新版本或确认已是最新）。
-    ///
-    /// 只有成功完成才记它；失败不记 —— 失败只写 `last_auto_update_attempt_ms` 进入 1 小时冷却，
-    /// 既防网络故障时每 30 秒重下一遍安装包（重试风暴），又把今天后续兜底机会留出来。
-    #[serde(default)]
-    pub(crate) last_auto_update_date: Option<String>,
-    /// 最近一次静默更新**尝试**的时刻（毫秒时间戳，含失败）：用于失败冷却 1 小时内不再撞墙。
+    /// 最近一次静默更新**尝试**的时刻（毫秒时间戳，不区分成功/无更新/失败）：
+    /// 任意一次尝试后统一冷却 1 小时，后台按此周期循环检查（不再按天封顶）。
     #[serde(default)]
     pub(crate) last_auto_update_attempt_ms: Option<i64>,
 }
@@ -800,14 +795,13 @@ mod tests {
                 }),
                 last_sample_hour: Some("2026-09-12 09".into()),
                 last_briefing_push_date: Some("2026-09-13".into()),
-                // 静默更新的「今天已跑」也必须在盘上：丢了就会在重启后同一天再更一遍
-                last_auto_update_date: Some("2026-09-14".into()),
-                last_auto_update_attempt_ms: None,
+                // 静默更新的「上次尝试时刻」必须在盘上：丢了就会在重启后立刻再查一遍
+                last_auto_update_attempt_ms: Some(1_700_000_100_000),
             },
         );
         let loaded = load_state(&dir);
         assert_eq!(loaded.last_run_date.as_deref(), Some("2026-09-12"));
-        assert_eq!(loaded.last_auto_update_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(loaded.last_auto_update_attempt_ms, Some(1_700_000_100_000));
         assert_eq!(loaded.last_refresh_scan_ms, Some(1_700_000_000_000));
         // 当天目标必须扛得住重启，否则「随机窗口」会被重启重新摇一次
         assert_eq!(

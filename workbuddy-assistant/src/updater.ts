@@ -217,7 +217,7 @@ export type AutoUpdateEvent =
 /**
  * 静默更新事件 → 可直接渲染的 [`UpdateProgress`]。
  *
- * 后端**不发**「已是最新」：每天一条「无更新」只会把日志页和界面都刷成噪音，
+ * 后端**不发**「已是最新」：每次周期检查都发「无更新」会把日志页和界面刷成噪音，
  * 所以这里也没有 `no-update` 分支。
  */
 export function autoUpdateProgress(e: AutoUpdateEvent): UpdateProgress {
