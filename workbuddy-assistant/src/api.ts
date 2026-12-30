@@ -249,3 +249,7 @@ export const BRIEFING_SEALED_EVENT = "credit-briefing-sealed";
  * 账号页与简报页读的是它，所以一次采集会让两个页面同时更新。
  */
 export const CREDITS_UPDATED_EVENT = "credits-updated";
+
+/** macOS：开启接管前无损预检「App 管理」写权限（只 open 不写，不改客户端任何文件） */
+export const checkTakeoverPermission = () =>
+  invoke<import("./types").AppPermissionStatus>("check_takeover_permission");

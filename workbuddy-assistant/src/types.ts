@@ -539,3 +539,17 @@ export interface DayEntry {
   accounts: BriefAccount[];
 }
 
+
+/** macOS「App 管理」权限预检结果（非 macOS 平台 required=false、granted=true） */
+export interface AppPermissionStatus {
+  /** 当前平台是否要求 App 管理权限 */
+  required: boolean;
+  /** 是否已具备对客户端补丁文件的写权限 */
+  granted: boolean;
+  /** 本助手当前包是否为 ad-hoc 签名（ad-hoc 每次换包/升级后需重新授权） */
+  adhoc_signed: boolean;
+  /** 探测目标（首个被拒文件或说明） */
+  target: string;
+  /** 人类可读结论或引导说明 */
+  detail: string;
+}

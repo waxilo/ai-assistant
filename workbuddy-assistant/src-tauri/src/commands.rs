@@ -1175,6 +1175,12 @@ pub fn open_external(url: String) -> Result<(), String> {
     oauth::open_in_browser(&url)
 }
 
+/// 接管前预检 macOS「App 管理」写权限（无损探测，不写不改客户端文件；非 macOS 恒放行）。
+#[tauri::command]
+pub fn check_takeover_permission() -> crate::client_patch::AppPermissionStatus {
+    crate::client_patch::app_permission_status()
+}
+
 /// 直达 macOS「App 管理」授权面板（深链写死，不经过 `open_external` 白名单放宽）。
 /// 写 `WorkBuddy.app` 内的 harness 产物受该权限管辖，被拒时前端可直接引导用户打开。
 #[tauri::command]
@@ -1560,6 +1566,12 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
     let was_running = workbuddy_running();
     match (old.proxy_enabled, next.proxy_enabled) {
         (false, true) => {
+            // 事前硬拦截：无「App 管理」权限时不写设置、不装补丁、不重启 WorkBuddy，
+            // 直接返回带稳定前缀的错误让前端弹引导弹窗（托盘等非界面入口同样受约束）。
+            let perm = crate::client_patch::app_permission_status();
+            if perm.required && !perm.granted {
+                return Err(crate::client_patch::permission_denied_error(&perm.detail));
+            }
             accounts::save_settings(&dir, &next).map_err(|e| e.to_string())?;
             if !wait_for_takeover(&home, &dir, next.proxy_port) {
                 // ⚠️ 回滚是一条要报告的路径（修 4）：下面那句「已回滚」是**承诺**，

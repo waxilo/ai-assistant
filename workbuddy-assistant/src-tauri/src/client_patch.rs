@@ -271,6 +271,153 @@ pub fn app_management_hint() -> String {
         .to_string()
 }
 
+/// `apply_settings` 预检拦截错误前缀：前端凭此前缀弹引导弹窗，不靠模糊匹配日志。
+pub const APP_MANAGEMENT_DENIED: &str = "APP_MANAGEMENT_DENIED:";
+
+pub fn permission_denied_error(detail: &str) -> String {
+    format!("{APP_MANAGEMENT_DENIED}{detail}")
+}
+
+/// macOS「App 管理」权限预检结果（非 macOS 平台 `required=false, granted=true`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AppPermissionStatus {
+    pub required: bool,
+    pub granted: bool,
+    pub adhoc_signed: bool,
+    pub target: String,
+    pub detail: String,
+}
+
+/// 把探测结果归纳为预检结论（纯函数）：
+/// 只有 `PermissionDenied` 才算 App 管理拦截；NotFound 等非权限 IO 错误与空目标都不冒充权限问题。
+#[cfg(any(target_os = "macos", test))]
+pub fn summarize_probe(
+    app_bundle: Option<PathBuf>,
+    probes: &[(PathBuf, Option<std::io::ErrorKind>)],
+    adhoc_signed: bool,
+) -> AppPermissionStatus {
+    if probes.is_empty() {
+        return AppPermissionStatus {
+            required: true,
+            granted: true,
+            adhoc_signed,
+            target: app_bundle.map(|p| p.display().to_string()).unwrap_or_default(),
+            detail: "未找到具体补丁文件，开启时将执行实际补丁检查".to_string(),
+        };
+    }
+    if let Some((path, _)) = probes
+        .iter()
+        .find(|(_, e)| *e == Some(std::io::ErrorKind::PermissionDenied))
+    {
+        let mut detail = app_management_hint();
+        if adhoc_signed {
+            detail.push_str(
+                "。另注：当前 WorkBuddyAssistant 是 ad-hoc 签名包（系统按文件哈希授权），\
+                 以后每次升级或更换二进制后哈希都会变，届时需先关闭再打开一次 App 管理开关",
+            );
+        }
+        return AppPermissionStatus {
+            required: true,
+            granted: false,
+            adhoc_signed,
+            target: path.display().to_string(),
+            detail,
+        };
+    }
+    AppPermissionStatus {
+        required: true,
+        granted: true,
+        adhoc_signed,
+        target: probes[0].0.display().to_string(),
+        detail: "App 管理权限已具备，可以直接开启接管".to_string(),
+    }
+}
+
+/// 当前助手 `.app` 是否 ad-hoc 签名（只读 `codesign -dv` 的 stderr，不修改任何文件）。
+#[cfg(target_os = "macos")]
+fn self_is_adhoc_signed() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(app) = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+    else {
+        // `tauri dev` 裸二进制未固定签名，按 ad-hoc 提示
+        return true;
+    };
+    std::process::Command::new("/usr/bin/codesign")
+        .arg("-dv")
+        .arg(app)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stderr).contains("adhoc"))
+        .unwrap_or(false)
+}
+
+/// 对目录做写权限探测：创建一个空探针文件并立即删除（不留痕）。
+#[cfg(target_os = "macos")]
+fn probe_dir_write(dir: &Path) -> Option<std::io::ErrorKind> {
+    let probe = dir.join(format!(".wb-perm-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            None
+        }
+        Err(e) => Some(e.kind()),
+    }
+}
+
+/// 接管前预检 macOS「App 管理」权限（非 macOS 恒放行）。
+///
+/// 无损原理：TCC 对应用包写入的拦截发生在 `open(O_WRONLY)` 阶段（EPERM），
+/// 因此对真实补丁目标 chunk 只 `OpenOptions::write(true).open()` 后**立即关闭、不写一字节**
+/// （不 truncate、不改 mtime、不破签名）；找不到 chunk 时退化为在对应目录「建即删」空探针文件。
+pub fn app_permission_status() -> AppPermissionStatus {
+    #[cfg(not(target_os = "macos"))]
+    {
+        AppPermissionStatus {
+            required: false,
+            granted: true,
+            adhoc_signed: false,
+            target: String::new(),
+            detail: String::new(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let adhoc = self_is_adhoc_signed();
+        let mut probes: Vec<(PathBuf, Option<std::io::ErrorKind>)> = Vec::new();
+        for (_, dir) in platform_targets().unwrap_or_default() {
+            if let Some(f) = find_harness(&dir) {
+                let r = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&f)
+                    .map(drop)
+                    .map_err(|e| e.kind());
+                probes.push((f, r.err()));
+            } else {
+                probes.push((dir.clone(), probe_dir_write(&dir)));
+            }
+        }
+        if probes.is_empty() {
+            if let Some(app) = macos_app_candidates()
+                .into_iter()
+                .find(|p| p.join("Contents").is_dir())
+            {
+                let contents = app.join("Contents");
+                probes.push((contents.clone(), probe_dir_write(&contents)));
+            }
+        }
+        summarize_probe(None, &probes, adhoc)
+    }
+}
+
 fn web_write_atomic(file: &Path, content: &str) -> std::io::Result<()> {
     crate::netfix::write_atomic(file, content)
 }
@@ -1109,5 +1256,55 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), SRC_5132);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 接管前 App 管理权限预检：结论归纳纯函数 ----
+    #[test]
+    fn precheck_all_ok_grants_permission() {
+        let f = PathBuf::from("/Applications/WorkBuddy.app/Contents/x.cjs");
+        let st = summarize_probe(Some(PathBuf::from("/Applications/WorkBuddy.app")), &[(f, None)], false);
+        assert!(st.required && st.granted);
+        assert!(!st.adhoc_signed);
+        assert!(st.detail.contains("已具备"));
+    }
+
+    #[test]
+    fn precheck_permission_denied_blocks_with_hint_and_adhoc_note() {
+        let f1 = PathBuf::from("/Applications/WorkBuddy.app/Contents/a.cjs");
+        let f2 = PathBuf::from("/Applications/WorkBuddy.app/Contents/b.cjs");
+        let probes = vec![
+            (f1.clone(), None),
+            (f2.clone(), Some(std::io::ErrorKind::PermissionDenied)),
+        ];
+        let st = summarize_probe(None, &probes, true);
+        assert!(st.required && !st.granted);
+        assert!(st.detail.contains("App 管理"));
+        assert!(st.detail.contains("ad-hoc"));
+        assert!(st.target.contains("b.cjs"), "target 应指向首个被拒的文件");
+
+        let plain = summarize_probe(None, &probes, false);
+        assert!(plain.required && !plain.granted);
+        assert!(!plain.detail.contains("ad-hoc"), "非 ad-hoc 签名不应加 ad-hoc 提示");
+    }
+
+    #[test]
+    fn precheck_non_permission_errors_and_empty_probes_do_not_block() {
+        let f = PathBuf::from("/Applications/WorkBuddy.app/Contents/missing.cjs");
+        let st = summarize_probe(
+            None,
+            &[(f, Some(std::io::ErrorKind::NotFound))],
+            false,
+        );
+        assert!(st.granted, "非权限错误（如文件刚好被升级换掉）不冒充权限拦截，交给补丁层报真实原因");
+
+        let empty = summarize_probe(None, &[], false);
+        assert!(empty.granted, "无可探测目标时不阻塞开启流程");
+    }
+
+    #[test]
+    fn permission_denied_error_carries_stable_prefix() {
+        let e = permission_denied_error("详情文案");
+        assert!(e.starts_with(APP_MANAGEMENT_DENIED));
+        assert!(e.contains("详情文案"));
     }
 }

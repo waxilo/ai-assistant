@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { relaunch } from "@tauri-apps/plugin-process";
 import type {
   Account,
+  AppPermissionStatus,
   ExternalHook,
   FreeModelsReport,
   JournalEvent,
@@ -9,6 +11,7 @@ import type {
 } from "../types";
 import {
   applySettings,
+  checkTakeoverPermission,
   takeoverEvents,
   clearTakeoverEvents,
   exportDiagnostics,
@@ -140,6 +143,17 @@ export function TakeoverPage({
   // 安全钩子：与接管一样动客户端配置且要重启 WorkBuddy，走独立命令（本地状态 + 乐观更新，失败回滚）
   const [hooksOff, setHooksOff] = useState(settings.security_hooks_disabled);
   const [hooksBusy, setHooksBusy] = useState(false);
+  // macOS「App 管理」事前预检：进页面先测一次；缺失即给常驻提示条，开启前不过则弹引导弹窗
+  const isMac = navigator.userAgent.includes("Mac");
+  const [permBanner, setPermBanner] = useState(false);
+  const [permDialog, setPermDialog] = useState<AppPermissionStatus | null>(null);
+  const [permChecking, setPermChecking] = useState(false);
+
+  useEffect(() => {
+    if (!isMac) return;
+    void checkTakeoverPermission().then((p) => setPermBanner(p.required && !p.granted));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // 企业终端钩子（公司 DLP 等）：开关会一并摘除，这里如实反映「摘干净了没有」
   const [extHooks, setExtHooks] = useState<ExternalHook[]>([]);
   const [hookBackup, setHookBackup] = useState(0);
@@ -306,8 +320,55 @@ export function TakeoverPage({
     ...over,
   });
 
-  /** 开关即拨即用：确认后立即应用（开启/关闭都会安全重启 WorkBuddy） */
+  /** 重新探测权限（弹窗按钮 / 从系统设置切回窗口获得焦点时调用） */
+  const recheckPerm = async () => {
+    setPermChecking(true);
+    try {
+      const p = await checkTakeoverPermission();
+      setPermDialog(p);
+      setPermBanner(p.required && !p.granted);
+      if (p.granted) {
+        onToast({ kind: "ok", text: "App 管理权限已具备，可以开启接管了" });
+      }
+      return p;
+    } catch (e) {
+      onToast({ kind: "err", text: String(e) });
+      return null;
+    } finally {
+      setPermChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!permDialog) return;
+    const onFocus = () => {
+      if (!permDialog.granted) void recheckPerm();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [permDialog]);
+
+  /** 开关即拨即用：macOS 开启前先过权限预检，不过则直接弹引导（不改配置、不重启 WorkBuddy） */
   const doToggle = async (next: boolean) => {
+    setErr("");
+    if (next && isMac) {
+      setPermChecking(true);
+      try {
+        const p = await checkTakeoverPermission();
+        setPermBanner(p.required && !p.granted);
+        if (p.required && !p.granted) {
+          setPermDialog(p);
+          return; // 权限未就绪：不弹「确认重启 WorkBuddy」、不动开关
+        }
+      } catch (e) {
+        setErr(String(e));
+        return;
+      } finally {
+        setPermChecking(false);
+      }
+    }
+
     const action = next ? "开启接管" : "关闭接管";
     const ok = await askConfirm({
       title: `${action}并重启 WorkBuddy`,
@@ -325,7 +386,22 @@ export function TakeoverPage({
       setProxyOn(next);
       await refreshStealth();
     } catch (e) {
-      setErr(String(e));
+      const msg = String(e);
+      const marker = "APP_MANAGEMENT_DENIED:";
+      const idx = msg.indexOf(marker);
+      if (next && idx >= 0) {
+        // 后端兜底预检拦截（例如托盘入口或预检与执行之间权限被撤）
+        setPermBanner(true);
+        setPermDialog({
+          required: true,
+          granted: false,
+          adhoc_signed: false,
+          target: "",
+          detail: msg.slice(idx + marker.length),
+        });
+      } else {
+        setErr(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -699,29 +775,23 @@ export function TakeoverPage({
           )}
         </div>
 
-        {navigator.userAgent.includes("Mac") &&
-          events.some((e) => e.detail.includes("App 管理")) && (
-            <div className="status-banner warn" style={{ marginBottom: 10 }}>
-              <IconAlertTriangle size={18} />
-              <div>
-                <strong>客户端地址补丁被 macOS「App 管理」拦截</strong>
-                <span>
-                  请打开「App 管理」并开启 WorkBuddyAssistant 开关（不会弹系统授权框；已有旧条目先「−」删掉再「+」重加），完成后重启本应用，再重开一次接管。
-                </span>
-              </div>
-              <button
-                className="btn"
-                onClick={() =>
-                  void openAppManagement().then(
-                    () => onToast({ kind: "ok", text: "已打开 App 管理面板：授权后请重启本应用再重开接管" }),
-                    (e) => onToast({ kind: "err", text: String(e) })
-                  )
-                }
-              >
-                打开 App 管理
-              </button>
+        {isMac && permBanner && (
+          <div className="status-banner warn" style={{ marginBottom: 10 }}>
+            <IconAlertTriangle size={18} />
+            <div>
+              <strong>尚未获得 macOS「App 管理」权限，无法开启接管</strong>
+              <span>
+                接管需要修改 WorkBuddy.app 内的地址解析层。请先开启「App 管理」权限并重启本助手完成授权生效（不会弹系统授权框）。
+              </span>
             </div>
-          )}
+            <button
+              className="btn"
+              onClick={() => void checkTakeoverPermission().then(setPermDialog)}
+            >
+              去授权
+            </button>
+          </div>
+        )}
 
         {events.length === 0 ? (
           <div className="feed-empty">暂无动态</div>
@@ -974,6 +1044,75 @@ export function TakeoverPage({
                   );
                 })}
               </ul>
+            )}
+          </div>
+        </Dialog>
+      )}
+
+      {permDialog && !permDialog.granted && (
+        <Dialog
+          size="md"
+          tone="warn"
+          icon={<IconShield size={16} />}
+          title="需要先开启「App 管理」权限"
+          subtitle="开启前预检未通过：当前还没有修改 WorkBuddy.app 内文件的权限（macOS 不会自动弹授权框）。"
+          label="开启 App 管理权限"
+          onClose={() => setPermDialog(null)}
+          tools={
+            <button
+              className="btn"
+              disabled={permChecking}
+              onClick={() =>
+                void askConfirm({
+                  title: "重启 WorkBuddyAssistant",
+                  body: "macOS 会缓存进程的权限判定。若在系统设置里开了开关但这里仍检测不到，点「确定」重启本助手后再开启接管即可。",
+                  okText: "重启本助手",
+                }).then((ok) => {
+                  if (ok) void relaunch();
+                })
+              }
+            >
+              重启本助手
+            </button>
+          }
+          footer={
+            <>
+              <button className="btn" disabled={permChecking} onClick={() => void recheckPerm()}>
+                {permChecking ? "检测中…" : "重新检测权限"}
+              </button>
+              <button
+                className="btn primary"
+                onClick={() =>
+                  void openAppManagement().then(
+                    () => onToast({ kind: "ok", text: "已打开「App 管理」：开启 WorkBuddyAssistant 后切回本窗口会自动重检" }),
+                    (e) => onToast({ kind: "err", text: String(e) })
+                  )
+                }
+              >
+                打开 App 管理
+              </button>
+            </>
+          }
+        >
+          <div style={{ display: "grid", gap: 10, fontSize: 13, lineHeight: 1.7 }}>
+            <ol style={{ margin: 0, paddingLeft: 20 }}>
+              <li>点右下角「<strong>打开 App 管理</strong>」，在列表找到 <strong>WorkBuddyAssistant</strong> 并把开关打开。</li>
+              <li>
+                列表里找不到：点「+」选择 <code>/Applications/WorkBuddyAssistant.app</code> 添加。
+              </li>
+              <li>
+                <strong>开关已经是打开的</strong>：先关掉再打开（或点「−」删掉再点「+」重加），确保系统按当前应用包的哈希重新授权。
+              </li>
+              <li>切回本窗口会自动重新检测；通过后关闭本弹窗，再拨动接管开关即可。</li>
+            </ol>
+            {permDialog.adhoc_signed && (
+              <div className="status-banner warn" style={{ margin: 0 }}>
+                <IconAlertTriangle size={16} />
+                <div>
+                  <strong>当前是 ad-hoc 签名包</strong>
+                  <span>系统按文件哈希（cdhash）授权，以后每次版本更新或替换二进制后哈希都会变，需要重新开关一次授权。</span>
+                </div>
+              </div>
             )}
           </div>
         </Dialog>
