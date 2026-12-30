@@ -358,6 +358,11 @@ pub async fn import_accounts(
     items: Vec<ImportItem>,
 ) -> Result<ImportReport, String> {
     let dir = data_dir(&app);
+    let imported_tokens: Vec<String> = items
+        .iter()
+        .map(|it| it.token.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut accounts = accounts::load_accounts(&dir);
     let report = merge_import(&mut accounts, items);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
@@ -368,6 +373,11 @@ pub async fn import_accounts(
     if broker::bound() {
         let _ = broker::sync(&dir, true).await;
     }
+
+    // 本机显式登录 / 重新登录的会话补一次官方设备上报（OAuth 浏览器授权本身不做设备上报），
+    // 同步完成后再返回，前端紧接着 `load()` 即可直接拿到「本地登录」徽标，无需等后台轮询。
+    crate::device::report_local_sessions(&app, &dir, &imported_tokens).await;
+
     Ok(report)
 }
 
@@ -1165,6 +1175,29 @@ pub fn open_external(url: String) -> Result<(), String> {
     oauth::open_in_browser(&url)
 }
 
+/// 直达 macOS「App 管理」授权面板（深链写死，不经过 `open_external` 白名单放宽）。
+/// 写 `WorkBuddy.app` 内的 harness 产物受该权限管辖，被拒时前端可直接引导用户打开。
+#[tauri::command]
+pub fn open_app_management() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        const PANE: &str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppBundles";
+        let status = std::process::Command::new("open")
+            .arg(PANE)
+            .status()
+            .map_err(|e| format!("打开 App 管理设置失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("打开 App 管理设置失败（状态 {status}）"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("「App 管理」是 macOS 专有的授权项，当前系统不需要这一步。".to_string())
+    }
+}
+
 #[tauri::command]
 pub fn get_settings(app: AppHandle) -> Result<Settings, String> {
     Ok(accounts::load_settings(&data_dir(&app)))
@@ -1477,19 +1510,12 @@ fn rollback_note(result: std::io::Result<()>) -> String {
 
 /// 客户端地址解析层（`client_patch`）是否已按目标端口落定。
 ///
-/// 该层只在 Windows 启用：其它平台 `ClientPatcher::sync` 是空操作、永不
-/// `mark_applied`，`applied_port()` 恒为 0。端口比对若无条件并进就绪条件，
-/// macOS 的 `wait_for_takeover` 必然 15 秒超时 → 开启即回滚。
+/// Windows 与 macOS 都会跑 `ClientPatcher::sync`：只有目标 chunk 真的确认处于
+/// 目标端口的补丁态（`Patched` 或已是补丁态的 `Already`）才会 `mark_applied(port)`；
+/// 打不上（版本不兼容 / macOS 缺「App 管理」权限）就不就绪，`wait_for_takeover`
+/// 如实超时回滚 —— 不再靠「开关全绿但流量不走代理」的假成功。
 fn client_patch_ready(port: u16) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        crate::client_patch::applied_port() == port
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = port;
-        true
-    }
+    crate::client_patch::applied_port() == port
 }
 
 fn wait_for_takeover(home: &std::path::Path, dir: &std::path::Path, port: u16) -> bool {

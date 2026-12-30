@@ -433,7 +433,7 @@ fn pick_index(ids: &[String], infos: &[ledger::CreditFact]) -> Option<usize> {
     best.or(if ids.is_empty() { None } else { Some(0) })
 }
 
-/// 把客户端地址解析层的结论写进接管动态。`Already` / `Missing` 是稳态，不记录。
+/// 把客户端地址解析层的结论写进接管动态。`Already` 是稳态，不记录。
 fn report_client_patch(
     dir: &std::path::Path,
     url: &str,
@@ -463,7 +463,7 @@ fn report_client_patch(
                     "客户端地址解析层：{version} 找不到可改的对话基址产物（{why}）—— 补丁没有落点，对话不会走反代"
                 ),
             ),
-            Outcome::Already | Outcome::Missing => {}
+            Outcome::Already => {}
         }
     }
 }
@@ -589,17 +589,23 @@ pub fn spawn(app: tauri::AppHandle) {
                         if let Err(e) = crate::product_patch::env_install(&crate::product_patch::mirror_path(&dir), &url) {
                             eprintln!("[proxy] 镜像 env 安装失败（文件 patch 层仍在保底）：{e}");
                         }
-                        stealth::journal_append(
-                            &dir,
-                            "mirror",
-                            &format!(
+                        let mirror_detail = if cfg!(target_os = "windows") {
+                            format!(
                                 "配置层已接管：{} → {}，{} 已就位（镜像源：{}）；env 由桌面端进程持有，若 WorkBuddy 客户端此刻已在运行，需重启客户端后生效",
                                 crate::product_patch::ENV_PRODUCT_CONFIG_PATH,
                                 crate::product_patch::mirror_path(&dir).display(),
                                 crate::product_patch::ENV_PRODUCT_CONFIG_V3,
                                 src.display(),
-                            ),
-                        );
+                            )
+                        } else {
+                            // macOS 上 env_install 不设置用户级 env，不能声称 ACC_PRODUCT_CONFIG_V3 已就位
+                            format!(
+                                "配置镜像已生成（镜像源：{}）；非 Windows 不写入用户级 {} 环境变量，对话接管以客户端地址解析层补丁为准",
+                                src.display(),
+                                crate::product_patch::ENV_PRODUCT_CONFIG_PATH,
+                            )
+                        };
+                        stealth::journal_append(&dir, "mirror", &mirror_detail);
                     }
                     installed_port = Some(port);
                     crate::tray::set_takeover_active(&app, true, port);

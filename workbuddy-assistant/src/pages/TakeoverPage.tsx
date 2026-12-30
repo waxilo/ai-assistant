@@ -12,6 +12,7 @@ import {
   takeoverEvents,
   clearTakeoverEvents,
   exportDiagnostics,
+  openAppManagement,
   saveSettings,
   setSecurityHooks,
   externalHooks,
@@ -697,6 +698,30 @@ export function TakeoverPage({
             </button>
           )}
         </div>
+
+        {navigator.userAgent.includes("Mac") &&
+          events.some((e) => e.detail.includes("App 管理")) && (
+            <div className="status-banner warn" style={{ marginBottom: 10 }}>
+              <IconAlertTriangle size={18} />
+              <div>
+                <strong>客户端地址补丁被 macOS「App 管理」拦截</strong>
+                <span>
+                  请打开「App 管理」并开启 WorkBuddyAssistant 开关（不会弹系统授权框；已有旧条目先「−」删掉再「+」重加），完成后重启本应用，再重开一次接管。
+                </span>
+              </div>
+              <button
+                className="btn"
+                onClick={() =>
+                  void openAppManagement().then(
+                    () => onToast({ kind: "ok", text: "已打开 App 管理面板：授权后请重启本应用再重开接管" }),
+                    (e) => onToast({ kind: "err", text: String(e) })
+                  )
+                }
+              >
+                打开 App 管理
+              </button>
+            </div>
+          )}
 
         {events.length === 0 ? (
           <div className="feed-empty">暂无动态</div>

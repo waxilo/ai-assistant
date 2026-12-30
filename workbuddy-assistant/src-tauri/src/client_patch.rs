@@ -73,14 +73,12 @@ pub enum Outcome {
     /// 2026-12-09 别人机器实锤：这个形态以前是静默 continue，「补丁从未落盘、
     /// 诊断却全绿」就是它。必须浮出水面。
     NoArtifact(String),
-    /// 没找到客户端（未安装 / 非 Windows / 产物不在预期位置）
-    Missing,
 }
 
 impl Outcome {
     /// 需要写进事件流的那一类（Already 是稳态，不刷屏）
     pub fn is_notable(&self) -> bool {
-        !matches!(self, Outcome::Already | Outcome::Missing)
+        !matches!(self, Outcome::Already)
     }
 }
 
@@ -250,12 +248,31 @@ fn ensure_backup(file: &Path, src: &str) -> bool {
 fn write(file: &Path, content: &str) -> Outcome {
     match web_write_atomic(file, content) {
         Ok(()) => Outcome::Patched,
-        Err(e) => Outcome::Incompatible(format!("写入失败：{e}")),
+        Err(e) => {
+            let mut msg = format!("写入失败：{e}");
+            // macOS「App 管理」(TCC) 拦截对其它已签名应用包的修改时只回 EPERM，
+            // 不给系统弹窗 —— 必须把授权路径说清楚，否则用户只看到「开关弹回去了」。
+            #[cfg(target_os = "macos")]
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                msg.push_str(&format!("；{}", app_management_hint()));
+            }
+            Outcome::Incompatible(msg)
+        }
     }
 }
 
-fn web_write_atomic(file: &Path, content: &str) -> Result<(), String> {
-    crate::netfix::write_atomic(file, content).map_err(|e| e.to_string())
+/// macOS「App 管理」授权指引（纯函数，便于单测；不往消息里塞用户目录路径以免泄漏）。
+#[cfg(any(target_os = "macos", test))]
+pub fn app_management_hint() -> String {
+    "macOS 拦截了对其它应用包的修改（App 管理权限）。\
+     请到「系统设置 → 隐私与安全性 → App 管理」打开「WorkBuddyAssistant」的开关\
+     （该服务不会弹授权框，需手动开；列表没有就点「+」从 /Applications 添加；\
+     若开关已开仍报此错，先点「−」删掉旧条目再「+」重加以匹配当前签名，然后重启本应用）"
+        .to_string()
+}
+
+fn web_write_atomic(file: &Path, content: &str) -> std::io::Result<()> {
+    crate::netfix::write_atomic(file, content)
 }
 
 /// 还原：当前文件仍是补丁态才用备份盖回去；官方升级已换掉文件的话只清理备份。
@@ -288,15 +305,71 @@ pub fn restore_file(file: &Path) -> bool {
 // 全绿，「对话不走反代」没有任何线索（2026-12-08 别人机器实测）。缺失现在会写
 // 接管动态事件。
 
-fn harness_dir(version_dir: &Path) -> PathBuf {
-    version_dir
-        .join("resources")
+/// 从 `resources` 目录到 harness `dist-server` 的子路径（两平台完全一致的尾段）。
+fn dist_server_under(resources: &Path) -> PathBuf {
+    resources
         .join("app.asar.unpacked")
         .join("node_modules")
         .join("@genie")
         .join("agent-harness")
         .join("cli")
         .join("dist-server")
+}
+
+/// Windows 布局：`versions/<ver>/resources/app.asar.unpacked/...`
+fn harness_dir(version_dir: &Path) -> PathBuf {
+    dist_server_under(&version_dir.join("resources"))
+}
+
+/// macOS 布局：`WorkBuddy.app/Contents/Resources/app.asar.unpacked/...`
+#[cfg(any(target_os = "macos", test))]
+fn macos_harness_dir(app_bundle: &Path) -> PathBuf {
+    dist_server_under(&app_bundle.join("Contents").join("Resources"))
+}
+
+/// macOS 客户端 `.app` 候选位置（与 `commands::open_workbuddy` 的查找范围一致）。
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_candidates() -> Vec<PathBuf> {
+    let mut v = vec![PathBuf::from("/Applications/WorkBuddy.app")];
+    if let Some(home) = dirs::home_dir() {
+        v.push(home.join("Applications").join("WorkBuddy.app"));
+    }
+    v
+}
+
+/// 一个待处理 harness 目录：(事件与基线用的标签, dist-server 目录)
+type HarnessTarget = (String, PathBuf);
+
+/// 当前平台的全部 harness 目标。
+/// `Err(hint)` = 连客户端安装位置都没找到（用于写一次性的「未找到」事件，不刷屏）。
+fn platform_targets() -> Result<Vec<HarnessTarget>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        match crate::install::install_root() {
+            Some(root) => Ok(list_versions(&crate::install::versions_root_of(&root))
+                .into_iter()
+                .map(|(ver, dir)| (ver, harness_dir(&dir)))
+                .collect()),
+            None => Err(crate::install::NOT_FOUND_HINT.to_string()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let found: Vec<HarnessTarget> = macos_app_candidates()
+            .into_iter()
+            .filter(|app| app.join("Contents").join("Resources").is_dir())
+            .map(|app| ("macOS".to_string(), macos_harness_dir(&app)))
+            .collect();
+        if found.is_empty() {
+            Err("未找到 /Applications/WorkBuddy.app（或 ~/Applications/WorkBuddy.app），请先启动一次 WorkBuddy".to_string())
+        } else {
+            Ok(found)
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err("当前平台未启用客户端地址解析补丁".to_string())
+    }
 }
 
 /// 在 dist-server 里找带目标函数的那份 chunk。分块流式读，命中即停（目录 25MB）。
@@ -441,57 +514,45 @@ impl ClientPatcher {
         self.confirmed.values().any(|b| b == base)
     }
 
-    /// 用通用发现的安装根跑一轮；找不到安装根时写一条接管动态事件
-    /// （只写一次，直到 [`Self::forget`] 复位）—— 这一层的缺失在旧代码里
-    /// 是完全静默的，「接管全绿但对话不走反代」就是它（2026-12-08）。
-    /// 客户端只有 Windows 版：其余平台维持旧语义（整层不启用、零事件）。
-    pub fn sync(&mut self, base: &str, dir: &std::path::Path) -> Vec<(String, Outcome)> {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (base, dir);
-            Vec::new()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            match crate::install::install_root() {
-                Some(root) => {
-                    self.root_missing_logged = false;
-                    self.sync_from_install_root(&root, base)
-                }
-                None => {
-                    if !self.root_missing_logged {
-                        self.root_missing_logged = true;
-                        crate::stealth::journal_append(
-                            dir,
-                            "patch",
-                            &format!(
-                                "客户端地址解析层：未找到客户端安装根（{}）\
-                                 —— 对话不会走反代，请先启动一次 WorkBuddy 客户端再开关一次接管。",
-                                crate::install::NOT_FOUND_HINT
-                            ),
-                        );
-                    }
-                    Vec::new()
-                }
+    /// 按当前平台的 harness 目标跑一轮（Windows 列 `versions/<ver>`，macOS 列 `.app`）。
+    /// 找不到安装位置时写一条接管动态事件（只写一次，直到 [`Self::forget`] 复位），
+    /// 绝不静默跳过 ——「接管全绿但对话不走反代」就是静默空转造成的（2026-12-08 起反复出现）。
+    pub fn sync(&mut self, base: &str, dir: &Path) -> Vec<(String, Outcome)> {
+        let targets = match platform_targets() {
+            Ok(t) => {
+                self.root_missing_logged = false;
+                t
             }
-        }
+            Err(hint) => {
+                if !self.root_missing_logged {
+                    self.root_missing_logged = true;
+                    crate::stealth::journal_append(
+                        dir,
+                        "patch",
+                        &format!(
+                            "客户端地址解析层：未找到客户端安装位置（{hint}）\
+                             —— 对话不会走反代，请先启动一次 WorkBuddy 客户端再开关一次接管。"
+                        ),
+                    );
+                }
+                return Vec::new();
+            }
+        };
+        self.sync_targets(targets, base)
     }
 
-    /// 返回本轮「值得写事件流」的结论（Patched / Incompatible / NoArtifact）。
-    pub fn sync_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
+    /// 统一处理一批目标目录，返回本轮「值得写事件流」的结论（Patched / Incompatible / NoArtifact）。
+    pub fn sync_targets(&mut self, targets: Vec<HarnessTarget>, base: &str) -> Vec<(String, Outcome)> {
         let mut out = Vec::new();
-        for (version, dir) in list_versions(root) {
+        for (version, harness) in targets {
             if let Some((file, stamp, last_base)) = self.seen.get(&version) {
                 // 稳态 = 文件没被换过 **且** base 没变（换端口/换入口必须重烘焙）
                 if file_stamp(file) == Some(*stamp) && last_base == base {
                     continue;
                 }
             }
-            let harness = harness_dir(&dir);
             let Some(file) = find_harness(&harness) else {
-                // 版本目录在、可改的产物不在（未解包完 / 结构变了）。以前这里静默
-                // continue，「补丁从未落盘、动态却全绿」零线索 —— 2026-12-09 别人
-                // 机器实锤。现在每版本报一次（心跳 5s 一轮，不能刷屏）。
+                // 目录在、可改的产物不在（未解包完 / 结构变了）。每目标报一次，心跳不刷屏。
                 if self.artifact_missing.insert(version.clone()) {
                     out.push((version.clone(), Outcome::NoArtifact(missing_reason(&harness))));
                 }
@@ -520,14 +581,22 @@ impl ClientPatcher {
         out
     }
 
-    /// 从「安装根」（含 versions 子目录那层）跑一轮补丁同步。
-    /// 必须下钻一层到 versions 再列版本：安装根直属的 versions/share-target/Assets
-    /// 不是版本号（2026-12-14 dev 版接管 15s 超时的根因）。
+    /// 按 Windows `versions/<ver>` 布局同步（保留给单测验证目录下钻）。
+    #[cfg(test)]
+    pub fn sync_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
+        let targets = list_versions(root)
+            .into_iter()
+            .map(|(ver, dir)| (ver, harness_dir(&dir)))
+            .collect();
+        self.sync_targets(targets, base)
+    }
+
+    #[cfg(test)]
     fn sync_from_install_root(&mut self, root: &Path, base: &str) -> Vec<(String, Outcome)> {
         self.sync_root(&crate::install::versions_root_of(root), base)
     }
 
-    /// 把已经处理过的版本清单清空（换端口/关接管后用不到，留着防误判）
+    /// 把已经处理过的目标清单清空（换端口/关接管后用不到，留着防误判）
     pub fn forget(&mut self) {
         self.seen.clear();
         self.confirmed.clear();
@@ -554,26 +623,31 @@ fn missing_reason(dir: &Path) -> String {
     }
 }
 
-/// 卸载时还原所有版本里的补丁（只动仍是补丁态的文件）。
+/// 卸载时还原所有目标里的补丁（只动仍是补丁态的文件）。
 ///
-/// 以**备份文件**为入口而不是重新扫 chunk：没有补丁的版本目录一次 read_dir 就结束，
+/// 以**备份文件**为入口而不是重新扫 chunk：没有补丁的目录一次 read_dir 就结束，
 /// 不必为找锚点去流式读整份 25MB 的产物。关闭接管、客户端不存在时都是这条路径。
 pub fn restore_all() -> usize {
-    match crate::install::install_root() {
-        Some(root) => restore_all_from_install_root(&root),
-        None => 0,
+    match platform_targets() {
+        Ok(targets) => restore_dirs(targets.into_iter().map(|(_, harness)| harness)),
+        Err(_) => 0,
     }
 }
 
 /// 从「安装根」（含 versions 子目录那层）整机还原，同样下钻 versions。
+#[cfg(test)]
 fn restore_all_from_install_root(root: &Path) -> usize {
     restore_all_in(&crate::install::versions_root_of(root))
 }
 
+#[cfg(test)]
 fn restore_all_in(root: &Path) -> usize {
+    restore_dirs(list_versions(root).into_iter().map(|(_, dir)| harness_dir(&dir)))
+}
+
+fn restore_dirs(dirs: impl Iterator<Item = PathBuf>) -> usize {
     let mut n = 0;
-    for (_, dir) in list_versions(root) {
-        let harness = harness_dir(&dir);
+    for harness in dirs {
         let Ok(rd) = fs::read_dir(&harness) else { continue };
         for e in rd.flatten() {
             let path = e.path();
@@ -995,5 +1069,45 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), SRC);
 
         let _ = fs::remove_dir_all(&install);
+    }
+
+    // ---- 场景 22：macOS `.app` 布局下钻正确，与 Windows 只在上层路径不同 ----
+    #[test]
+    fn macos_harness_dir_uses_contents_resources_layout() {
+        let app = PathBuf::from("/Applications/WorkBuddy.app");
+        let dir = macos_harness_dir(&app);
+        assert_eq!(
+            dir,
+            PathBuf::from("/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/@genie/agent-harness/cli/dist-server")
+        );
+        assert!(app_management_hint().contains("App 管理"));
+        assert!(app_management_hint().contains("不会弹授权框"));
+    }
+
+    // ---- 场景 23：macOS 目标列表走同一套 sync_targets / 还原逻辑（5.13.2 真实函数体）----
+    #[test]
+    fn sync_targets_patches_and_restores_macos_bundle() {
+        const SRC_5132: &str = r#"resolveModelBaseURL(e){let{envBaseURL:t,modelConfigUrl:r,productEndpoint:o,modelId:n,modelConfig:i,customEndpoint:s}=e;if(r?.trim())return r;let a=this.productManager.getEndpoint()||o;if(s&&(!a||a===s))return`${s}/v2`;if(t&&!(0,ee.GO)()?.overridesEndpoint)return t;throw new w.uJ("none");return this.warnIfEnvEndpointMismatch(a),`${a}/v2`}"#;
+        let root = sandbox();
+        let app = root.join("WorkBuddy.app");
+        let harness = macos_harness_dir(&app);
+        fs::create_dir_all(&harness).unwrap();
+        let file = harness.join("9835.cjs");
+        fs::write(&file, SRC_5132).unwrap();
+
+        let mut p = ClientPatcher::new();
+        let targets = vec![("macOS".to_string(), harness.clone())];
+        let first = p.sync_targets(targets.clone(), URL_8787);
+        assert_eq!(first, vec![("macOS".to_string(), Outcome::Patched)]);
+        assert!(p.any_confirmed_at(URL_8787));
+        // 已在补丁态的文件再次走 sync_targets（Already）也确认就绪，不要求写盘权限
+        let second = p.sync_targets(vec![("macOS".to_string(), harness.clone())], URL_8787);
+        assert!(second.is_empty(), "稳态不重复报事件");
+        assert!(p.any_confirmed_at(URL_8787));
+
+        assert_eq!(restore_dirs(vec![harness].into_iter()), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), SRC_5132);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

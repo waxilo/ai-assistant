@@ -129,6 +129,7 @@ pub fn run() {
             commands::oauth_start,
             commands::oauth_poll,
             commands::open_external,
+            commands::open_app_management,
             // 凭证管家：都是池级命令，不带账号 id（一池一 uuid、池内一把闸）
             commands::broker_upload,
             commands::broker_link,

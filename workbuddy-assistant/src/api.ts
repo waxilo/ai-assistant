@@ -89,6 +89,10 @@ export const oauthPoll = (loginId: string) =>
 export const openExternal = (url: string) =>
   invoke<void>("open_external", { url });
 
+/** macOS：直达「系统设置 → 隐私与安全性 → App 管理」（写入客户端 harness 补丁被拒时用） */
+export const openAppManagement = () =>
+  invoke<void>("open_app_management");
+
 // ── 凭证池：四个命令都是**池级**的，都不带账号 id ──────────────────────────
 //
 // 一池一个 uuid、池内一把闸，所以这里的动作作用范围是「整台机器」。
