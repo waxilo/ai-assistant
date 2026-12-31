@@ -130,6 +130,11 @@ const RATE_LIMIT_MIN: Duration = Duration::from_secs(30);
 /// 冷却时长上限：解析结果再离谱也不能把账号锁死超过一天
 const RATE_LIMIT_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// 凭证级临时屏蔽时长：上游 401 后该账号（这张票）在这段时间内不再被选中。
+/// 只是「等判死落地/等整池同步换票」的过渡窗口；换到新票或写入 `invalidated_at`
+/// 后自然不再需要它。
+const AUTH_BLOCK_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// 限流冷却的存储键：**账号 × 模型**。
 ///
 /// 键必须带模型。实测（2026-09-14）：同一账号 `hy3` 吃 429 的同一时刻，主模型
@@ -225,6 +230,42 @@ fn set_cooldown(
         );
     }
     entry
+}
+
+/// 凭证级临时屏蔽表：account_id → (被官方 401 拒绝的那张 token, 解禁时刻 ms)。
+///
+/// 与限流冷却的区别：401 是**凭证级**的（整张票被吊销，与模型无关），所以按账号整体屏蔽；
+/// 键里带上被拒的 token，账号换到新票后自动解除，无需显式清理。
+fn auth_block() -> &'static Mutex<HashMap<String, (String, i64)>> {
+    static BLOCK: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+    BLOCK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 记一条凭证级临时屏蔽，返回解禁时刻（unix 毫秒）。
+fn set_auth_block(account_id: &str, token: &str) -> i64 {
+    let now = now_ms();
+    let until = now + AUTH_BLOCK_TTL.as_millis() as i64;
+    if let Ok(mut m) = auth_block().lock() {
+        m.retain(|_, (_, u)| *u > now);
+        m.insert(account_id.to_string(), (token.to_string(), until));
+    }
+    until
+}
+
+/// 该账号的这张票是否仍在临时屏蔽窗口内。换票（token 不同）即视为已解除；过期条目顺手清掉。
+fn auth_blocked(account_id: &str, token: &str) -> bool {
+    let Ok(mut m) = auth_block().lock() else {
+        return false;
+    };
+    let now = now_ms();
+    m.retain(|_, (_, u)| *u > now);
+    m.get(account_id)
+        .is_some_and(|(t, _)| t == token.trim())
+}
+
+/// 401 是否还能换号重试：仅对话请求参与（非对话请求 401 原样透传），且未到重试上限。
+fn should_auth_failover(is_chat: bool, ban_len: usize) -> bool {
+    is_chat && ban_len + 1 < FAILOVER_MAX_TRIES
 }
 
 /// 日志里那半句「冷却 …」：带解禁时刻与来源的可读说明
@@ -916,6 +957,9 @@ fn handle_conn(mut stream: TcpStream, app: tauri::AppHandle) {
     //    设置里关掉「限流时切换备用账号」后，这条路径整个不生效：429 直接透传，
     //    该会话自始至终只用一个账号（见下面的 rate_limited 分支）。
     let mut ban: Vec<String> = Vec::new();
+    // 对话请求吃 401 时缓冲下来：若后面已无备用账号可切，把这份 401 原样回给下游
+    // （而不是让 choose_account 返回 None 变成 503）。
+    let mut last_auth_401: Option<(RateLimited, accounts::Account)> = None;
     loop {
         let Some(account) = tauri::async_runtime::block_on(choose_account(
             &dir,
@@ -923,6 +967,10 @@ fn handle_conn(mut stream: TcpStream, app: tauri::AppHandle) {
             &ban,
             model.as_deref(),
         )) else {
+            if let Some((rl, acct)) = last_auth_401.take() {
+                forward_rate_limited(&mut stream, &rl, &acct, &host);
+                return;
+            }
             respond(&mut stream, 503, "text/plain", b"no account available", &[]);
             return;
         };
@@ -968,6 +1016,44 @@ fn handle_conn(mut stream: TcpStream, app: tauri::AppHandle) {
 
         match upstream {
             Ok(resp) => {
+                // 上游 401：官方网关拒绝这张票（凭证级，与模型无关）。
+                // 1) 立刻临时屏蔽该账号（10 分钟，换新票自动解除），后续选号不再选它；
+                // 2) 异步调判死接口标记这张票（不阻塞本次请求）；
+                // 3) 对话请求换下一个账号重发同一请求（对 CLI 无感）；非对话请求不换号，401 原样透传。
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    let until = set_auth_block(&account.id, &account.token);
+                    spawn_token_dead_mark(&dir, &account);
+                    if should_auth_failover(is_chat, ban.len()) {
+                        let buffered = tauri::async_runtime::block_on(read_rate_limited(resp));
+                        stealth::journal_append(
+                            &dir,
+                            "failover",
+                            &format!(
+                                "上游返回 401：账号「{}」的凭证被拒，已临时屏蔽至 {}，切换备用账号重试",
+                                account.name,
+                                until_text(until)
+                            ),
+                        );
+                        ban.push(account.id.clone());
+                        last_auth_401 = Some((buffered, account));
+                        continue;
+                    }
+                    stealth::journal_append(
+                        &dir,
+                        "failover",
+                        &format!(
+                            "上游返回 401：账号「{}」的凭证被拒，已临时屏蔽至 {}，{}",
+                            account.name,
+                            until_text(until),
+                            if is_chat {
+                                "已无备用账号或重试次数用尽，401 原样透传"
+                            } else {
+                                "非对话请求不换号，401 原样透传"
+                            }
+                        ),
+                    );
+                }
+
                 // 是不是「该走限流无感切换」的响应：会话内聊天 + 命中启用切换的模型 + 上游 429。
                 // 先算一次，下面两条路径共用——防御优先那条也得先认出这是限流。
                 let rate_limited = should_failover(
@@ -1415,6 +1501,23 @@ fn write_chunk_end(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+/// 上游 401 后异步判死这张票：调云端 `/invalidate` 标记 + 写本地 `invalidated_at`。
+/// 不阻塞本次请求；本地新写死标才记对客「凭证失效」事件。
+fn spawn_token_dead_mark(dir: &std::path::Path, account: &accounts::Account) {
+    let dir_buf = dir.to_path_buf();
+    let token = account.token.clone();
+    let name = account.name.clone();
+    tauri::async_runtime::spawn(async move {
+        if crate::broker::note_token_dead_direct(&dir_buf, &token).await {
+            let _ = stealth::journal_append(
+                &dir_buf,
+                "proxy_auth_rejected",
+                &format!("上游返回 401：账号「{name}」的凭证已判死（后续不再选它）"),
+            );
+        }
+    });
+}
+
 /// 边收边转：上游出一个 chunk 就往下游写一个。
 ///
 /// 中途出错只能断开 —— chunked 没有「出错补报」机制，但对端看到流被截断
@@ -1428,23 +1531,6 @@ fn stream_response(
     path: &str,
 ) {
     let status = resp.status().as_u16();
-    // 官方接口用这张票回 401：先与云端池里的票对比（一致才写本地死亡标志并上报云端）。
-    // stream_response 是同步函数，异步核对丢进后台任务；判死成立才记对客「凭证失效」事件。
-    if status == 401 {
-        let dir_buf = dir.to_path_buf();
-        let token = account.token.clone();
-        let name = account.name.clone();
-        tauri::async_runtime::spawn(async move {
-            let dead = crate::broker::note_tokens_rejected(&dir_buf, std::slice::from_ref(&token)).await;
-            if !dead.is_empty() {
-                let _ = stealth::journal_append(
-                    &dir_buf,
-                    "proxy_auth_rejected",
-                    &format!("上游返回 401：账号「{name}」的凭证已判死（后续不再选它）"),
-                );
-            }
-        });
-    }
     // 诊断用：上游返回 4xx/5xx 时落盘，便于区分「代理自己回的 400」与「上游 400 透传」
     if status >= 400 {
         let _ = stealth::journal_append(
@@ -1671,6 +1757,9 @@ async fn choose_account(
     if accounts.is_empty() {
         return None;
     }
+    // 凭证级临时屏蔽（上游 401 后 10 分钟内不再选它；换新票自动解除）。
+    // 软过滤：全员都被屏蔽时仍照常选——让上游裁决也比代理直接 503 有信息量。
+    let accounts = available_candidates(&accounts, |a| auth_blocked(&a.id, &a.token));
     let usable = available_candidates(&accounts, |a| cooling(&a.id, model));
 
     // 过滤完直接排序：候选集已经把「本轮请求不可用」的账号剔干净了——
@@ -2009,6 +2098,70 @@ mod tests {
         assert_eq!(got, vec!["a".to_string(), "c".to_string()]);
         // 全员冷却 → 软过滤退回全部：让上游裁决也比代理直接 503 有信息量
         assert_eq!(ids(&available_candidates(&all, |_| true)).len(), 3);
+    }
+
+    #[test]
+    fn auth_block_is_scoped_to_account_and_token_and_expires() {
+        if let Ok(mut m) = auth_block().lock() {
+            m.clear();
+        }
+        let until = set_auth_block("acct", "tok-old");
+        assert!(until > now_ms(), "解禁时刻应落在将来");
+        assert!(auth_blocked("acct", "tok-old"), "同账号同票应被屏蔽");
+        assert!(!auth_blocked("acct", "tok-new"), "换到新票自动解除");
+        assert!(!auth_blocked("other", "tok-old"), "别的账号不受影响");
+
+        // 过期自动失效并顺手清条目
+        if let Ok(mut m) = auth_block().lock() {
+            m.insert("stale".into(), ("t".into(), now_ms() - 1));
+        }
+        assert!(!auth_blocked("stale", "t"), "过期应自动解除");
+        assert!(
+            auth_block().lock().map(|m| m.get("stale").is_none()).unwrap_or(false),
+            "过期条目应被顺手清理"
+        );
+    }
+
+    #[test]
+    fn auth_blocked_candidates_are_skipped_unless_all_blocked() {
+        let mk = |id: &str| crate::accounts::Account {
+            id: id.into(),
+            name: id.into(),
+            phone: None,
+            token: "tok".into(),
+            refresh_token: None,
+            expires_at: None,
+            rt_expires_at: None,
+            base_url: None,
+            created_at: String::new(),
+            checked_today: None,
+            invalidated_at: None,
+            renew_blocked_until: None,
+            last: None,
+        };
+        if let Ok(mut m) = auth_block().lock() {
+            m.clear();
+        }
+        let all = vec![mk("a"), mk("b"), mk("c")];
+        let ids = |v: &[crate::accounts::Account]| -> Vec<String> {
+            v.iter().map(|a| a.id.clone()).collect()
+        };
+        set_auth_block("b", "tok");
+        let got = ids(&available_candidates(&all, |a| auth_blocked(&a.id, &a.token)));
+        assert_eq!(got, vec!["a".to_string(), "c".to_string()], "被屏蔽的账号应跳过");
+        // 全员屏蔽 → 软过滤退回全部，不直接 503
+        set_auth_block("a", "tok");
+        set_auth_block("c", "tok");
+        let got = ids(&available_candidates(&all, |a| auth_blocked(&a.id, &a.token)));
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn auth_failover_only_for_chat_and_within_retry_budget() {
+        assert!(should_auth_failover(true, 0));
+        assert!(should_auth_failover(true, 1));
+        assert!(!should_auth_failover(true, FAILOVER_MAX_TRIES - 1), "达到重试上限");
+        assert!(!should_auth_failover(false, 0), "非对话请求不换号");
     }
 
     #[test]

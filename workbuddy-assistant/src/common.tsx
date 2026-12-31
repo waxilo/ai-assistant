@@ -288,6 +288,14 @@ export function needsRelogin(rtExpiresAt?: number | null): boolean {
   return rtExpiresAt != null && rtExpiresAt <= Date.now();
 }
 
+/** 凭证是否已失效：被官方判死（`invalidated_at`）或续签链已过期（需重新登录）。 */
+export function isAccountDead(a: {
+  invalidated_at?: number | null;
+  rt_expires_at?: number | null;
+}): boolean {
+  return a.invalidated_at != null || needsRelogin(a.rt_expires_at);
+}
+
 /// 积分过期倒计时：毫秒时间戳 → 「还有 N 天后过期」，看起来更直观。
 /// 已过期的返回「已过期」并标 expired。null/非法返回「—」。
 export function expiryCountdown(

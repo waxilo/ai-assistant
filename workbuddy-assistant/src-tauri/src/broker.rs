@@ -511,6 +511,8 @@ pub struct CloudAccount {
     pub expires_at: Option<i64>,
     pub rt_expires_at: Option<i64>,
     pub updated_at: Option<i64>,
+    /// 凭证被官方判死（上游 401）的时刻；非空 = 失效
+    pub invalidated_at: Option<i64>,
     /// 只在「已删除」里出现
     pub deleted_at: Option<i64>,
 }
@@ -553,6 +555,7 @@ fn cloud_account(item: &PoolItem) -> CloudAccount {
         expires_at: item_expiry(item),
         rt_expires_at: item.rt_expires_at,
         updated_at: item.updated_at,
+        invalidated_at: item.invalidated_at,
         deleted_at: item.deleted_at,
     }
 }
@@ -2346,6 +2349,52 @@ pub async fn note_tokens_rejected(dir: &Path, tokens: &[String]) -> Vec<String> 
     run_token_rejections(dir, &mut accounts, tokens, true).await
 }
 
+/// 反代收到上游 401 后对这张票的判死（**不等云端快照比对**）。
+///
+/// 与 [`note_tokens_rejected`] 的区别：反代刚刚亲手用这张票打了官方接口并被 401 拒绝，
+/// 不必再拉云端快照确认。先异步调 `/invalidate` 标死云端这张票（服务端按
+/// `access_token` 精确匹配，云端已换新票时匹配 0 条、无副作用），再写本地
+/// `invalidated_at`（后续选号不再选它；下轮整池同步若发现云端已换新票，会按
+/// 「本机判死 + 池里票不同 → 换血」把死标清掉）。返回本地是否新写了死标。
+pub async fn note_token_dead_direct(dir: &Path, token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    report_invalid_token(token).await;
+    mark_local_token_dead(dir, token, chrono::Utc::now().timestamp_millis())
+}
+
+/// 把本地 `accounts.json` 里 token 精确匹配且尚未判死的账号写上 `invalidated_at` 并落盘。
+/// 返回是否新写了死标。
+fn mark_local_token_dead(dir: &Path, token: &str, now: i64) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let mut latest = crate::accounts::load_accounts(dir);
+    let mut changed = false;
+    for a in latest.iter_mut() {
+        if a.token.trim() == token && a.invalidated_at.is_none() {
+            a.invalidated_at = Some(now);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = crate::accounts::save_accounts(dir, &latest) {
+            crate::logs::push(
+                dir,
+                crate::logs::CAT_SYSTEM,
+                "凭证池",
+                false,
+                format!("token 判死落盘失败（下轮 401 会重判）：{e}"),
+            );
+            return false;
+        }
+    }
+    changed
+}
+
 /// 同 [`note_tokens_rejected`] 的判死规则，但**只改调用方手里的内存列表、不落盘**。
 /// 给「循环前 load、循环后统一 save」的刷新积分路径用，避免外部落盘被其末尾的旧内存覆盖。
 pub async fn apply_token_rejections(dir: &Path, accounts: &mut [Account], tokens: &[String]) {
@@ -3333,6 +3382,24 @@ mod tests {
     }
 
     #[test]
+    fn direct_death_mark_only_marks_matching_token() {
+        let dir = std::env::temp_dir().join(format!("wba-broker-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        accounts::save_accounts(&dir, &[acct("a", Some("1"), "t1"), acct("b", Some("2"), "t2")])
+            .expect("写测试账号");
+
+        assert!(mark_local_token_dead(&dir, "t1", 777), "匹配的票应写死标");
+        let after = accounts::load_accounts(&dir);
+        assert_eq!(after[0].invalidated_at, Some(777));
+        assert_eq!(after[1].invalidated_at, None, "其它账号不受影响");
+        assert!(!mark_local_token_dead(&dir, "t1", 888), "已判死的不重复写");
+        assert!(!mark_local_token_dead(&dir, "nope", 888), "没匹配的票不改任何行");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reject_does_not_re_report_already_dead_tokens_or_match_cloud_tombs() {
         // 本机已判死：重复 401 不重复产出上报
         let mut accounts = vec![acct("100", Some("100"), "t1")];
@@ -4286,6 +4353,29 @@ mod tests {
         assert!(!json.contains("access_token"));
         assert!(!json.contains("refresh_token"));
         assert!(json.contains("\"accounts\""));
+    }
+
+    #[test]
+    fn cloud_view_projects_invalidated_at_for_grey_out() {
+        // 云端弹窗要按 invalidated_at 把失效条目整行置灰，字段必须透传出去
+        let mut dead = item("138", "dead", Some(1));
+        dead.invalidated_at = Some(777);
+        let view = cloud_view(
+            &CloudCache {
+                uuid: "u".into(),
+                items: vec![dead, item("139", "alive", Some(1))],
+                deleted: Vec::new(),
+                version: Some(1),
+                at_ms: 1,
+            },
+            &HashSet::new(),
+            false,
+            None,
+        );
+        let dead_row = view.accounts.iter().find(|a| a.key == "138").unwrap();
+        assert_eq!(dead_row.invalidated_at, Some(777));
+        let alive_row = view.accounts.iter().find(|a| a.key == "139").unwrap();
+        assert_eq!(alive_row.invalidated_at, None);
     }
 
     // ── 本地 → 云端方向（[`should_upload`]）────────────────────────────

@@ -37,6 +37,8 @@ export interface Account {
   credits: CreditFact | null;
   /** 服务端「今日是否已签到」的真实状态（持久化）；null = 未查询/失败 */
   checked_today: boolean | null;
+  /** 凭证被官方判死（上游返回 401 后标记）的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   /**
    * 账号来源（后端现算，不落盘）：`local` = 本机登录，无条件续签；
    * `cloud` = 从云端池收养的，只有续签设备才续；`imported` = JSON 导入的公用 token，
@@ -258,6 +260,8 @@ export interface CloudAccount {
   expires_at: number | null;
   rt_expires_at: number | null;
   updated_at: number | null;
+  /** 凭证被官方判死的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   /** 只在「已删除」里出现 */
   deleted_at: number | null;
 }
