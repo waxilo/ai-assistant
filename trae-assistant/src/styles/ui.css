@@ -348,6 +348,14 @@
 .data-table tbody tr:hover td {
   background: var(--row-hover);
 }
+/* 失效账号整行置灰（按钮仍可点，保留核对入口） */
+.data-table tbody tr.row-dead td {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+.data-table tbody tr.row-dead:hover td {
+  background: transparent;
+}
 .data-table tbody tr:last-child td {
   border-bottom: none;
 }

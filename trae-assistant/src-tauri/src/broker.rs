@@ -406,6 +406,8 @@ pub struct CloudAccount {
     pub expires_at: Option<i64>,
     pub rt_expires_at: Option<i64>,
     pub updated_at: Option<i64>,
+    /// 凭证被官方判死（上游 401）的时刻；非空 = 失效
+    pub invalidated_at: Option<i64>,
     /// 只在「已删除」里出现
     pub deleted_at: Option<i64>,
 }
@@ -448,6 +450,7 @@ fn cloud_account(item: &PoolItem) -> CloudAccount {
         expires_at: item_expiry(item),
         rt_expires_at: item.rt_expires_at,
         updated_at: item.updated_at,
+        invalidated_at: item.invalidated_at,
         deleted_at: item.deleted_at,
     }
 }

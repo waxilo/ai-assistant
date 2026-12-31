@@ -195,6 +195,161 @@ pub fn status(target: &AppTarget) -> PatchStatus {
     }
 }
 
+// ---------------------------------------------------------------------------
+// macOS「App 管理」权限预检
+// ---------------------------------------------------------------------------
+
+/// `enable_endpoint` 预检拦截错误前缀：前端凭此前缀弹引导弹窗，不靠模糊匹配日志。
+pub const APP_MANAGEMENT_DENIED: &str = "APP_MANAGEMENT_DENIED:";
+
+/// macOS 拦截写其他应用包时的引导文案。
+pub fn app_management_hint() -> String {
+    "macOS 拦截了对其它应用包的修改（App 管理权限）。\
+     请到「系统设置 → 隐私与安全性 → App 管理」打开「TraeAssistant」的开关\
+     （该服务不会弹授权框，需手动开；列表没有就点「+」从 /Applications 添加；\
+     若开关已开仍报此错，先点「−」删掉旧条目再「+」重加以匹配当前签名，然后重启本应用）"
+        .to_string()
+}
+
+/// macOS「App 管理」权限预检结果（非 macOS 平台 `required=false, granted=true`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AppPermissionStatus {
+    pub required: bool,
+    pub granted: bool,
+    pub adhoc_signed: bool,
+    pub target: String,
+    pub detail: String,
+}
+
+/// 把探测结果归纳为预检结论（纯函数）：
+/// 只有 `PermissionDenied` 才算 App 管理拦截；NotFound 等非权限 IO 错误与空目标都不冒充权限问题。
+#[cfg(any(target_os = "macos", test))]
+pub fn summarize_probe(
+    probes: &[(PathBuf, Option<std::io::ErrorKind>)],
+    adhoc_signed: bool,
+) -> AppPermissionStatus {
+    if probes.is_empty() {
+        return AppPermissionStatus {
+            required: true,
+            granted: true,
+            adhoc_signed,
+            target: String::new(),
+            detail: "未发现 Trae CN 的补丁文件，开启时将执行实际补丁检查".to_string(),
+        };
+    }
+    if let Some((path, _)) = probes
+        .iter()
+        .find(|(_, e)| *e == Some(std::io::ErrorKind::PermissionDenied))
+    {
+        let mut detail = app_management_hint();
+        if adhoc_signed {
+            detail.push_str(
+                "。另注：当前 TraeAssistant 是 ad-hoc 签名包（系统按文件哈希授权），\
+                 以后每次升级或更换二进制后哈希都会变，届时需先关闭再打开一次 App 管理开关",
+            );
+        }
+        return AppPermissionStatus {
+            required: true,
+            granted: false,
+            adhoc_signed,
+            target: path.display().to_string(),
+            detail,
+        };
+    }
+    AppPermissionStatus {
+        required: true,
+        granted: true,
+        adhoc_signed,
+        target: probes[0].0.display().to_string(),
+        detail: "App 管理权限已具备，可以直接开启接管".to_string(),
+    }
+}
+
+/// 当前助手 `.app` 是否 ad-hoc 签名（只读 `codesign -dv` 的 stderr，不修改任何文件）。
+#[cfg(target_os = "macos")]
+fn self_is_adhoc_signed() -> bool {
+    // 签名属性在进程生命周期内不变：缓存一次，避免每次权限预检都 spawn 一次 codesign
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(app) = exe
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e == "app"))
+        else {
+            // `tauri dev` 裸二进制未固定签名，按 ad-hoc 提示
+            return true;
+        };
+        std::process::Command::new("/usr/bin/codesign")
+            .arg("-dv")
+            .arg(app)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).contains("adhoc"))
+            .unwrap_or(false)
+    })
+}
+
+/// 对目录做写权限探测：创建一个空探针文件并立即删除（不留痕）。
+#[cfg(target_os = "macos")]
+fn probe_dir_write(dir: &Path) -> Option<std::io::ErrorKind> {
+    let probe = dir.join(format!(".tw-perm-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            None
+        }
+        Err(e) => Some(e.kind()),
+    }
+}
+
+/// 接管前预检 macOS「App 管理」权限（非 macOS 恒放行）。
+///
+/// 无损原理：TCC 对应用包写入的拦截发生在 `open(O_WRONLY)` 阶段（EPERM），
+/// 因此对真实补丁目标 `out/main.js` 只 `OpenOptions::write(true).open()` 后**立即关闭、
+/// 不写一字节**（不 truncate、不改 mtime）；文件不存在时退化为在对应目录「建即删」空探针。
+pub fn app_permission_status() -> AppPermissionStatus {
+    #[cfg(not(target_os = "macos"))]
+    {
+        AppPermissionStatus {
+            required: false,
+            granted: true,
+            adhoc_signed: false,
+            target: String::new(),
+            detail: String::new(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let adhoc = self_is_adhoc_signed();
+        let mut probes: Vec<(PathBuf, Option<std::io::ErrorKind>)> = Vec::new();
+        for t in crate::target::discover() {
+            let f = t.main_js_path();
+            if f.exists() {
+                let r = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&f)
+                    .map(drop)
+                    .map_err(|e| e.kind());
+                probes.push((f, r.err()));
+            } else {
+                let dir = f
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| t.app_dir.clone());
+                probes.push((dir.clone(), probe_dir_write(&dir)));
+            }
+        }
+        summarize_probe(&probes, adhoc)
+    }
+}
+
 /// 某个目标当前是否已打补丁（供 `endpoint::preflight` 的不变量使用）。
 pub fn is_patched(target: &AppTarget) -> bool {
     status(target).patched
@@ -727,5 +882,47 @@ r=["https://*.traeapi.us/*","https://*/trae/*","wss://*/explorer/*","ws://*/expl
             assert_eq!(sha256_hex(&unpatch_text(&patched).unwrap()), sha256_hex(&text));
             eprintln!("[{}] 内存往返一致 ✓", t.id);
         }
+    }
+
+    // ---- 接管前 App 管理权限预检：结论归纳纯函数 ----
+
+    #[test]
+    fn precheck_permission_denied_blocks_with_hint_and_adhoc_note() {
+        let f = PathBuf::from("/Applications/Trae CN.app/Contents/Resources/app/out/main.js");
+        let st = summarize_probe(
+            &[(f, Some(std::io::ErrorKind::PermissionDenied))],
+            true,
+        );
+        assert!(st.required && !st.granted);
+        assert!(st.detail.contains("App 管理"), "要指出该去开哪个开关：{}", st.detail);
+        assert!(st.detail.contains("ad-hoc"), "ad-hoc 包要提示升级后重新授权");
+        assert!(st.target.contains("main.js"));
+    }
+
+    #[test]
+    fn precheck_non_permission_errors_and_empty_probes_do_not_block() {
+        // NotFound 等非权限错误不能冒充权限问题（文件被升级换走时不能把用户骗去开开关）
+        let f = PathBuf::from("/tmp/x/out/main.js");
+        let st = summarize_probe(&[(f.clone(), Some(std::io::ErrorKind::NotFound))], false);
+        assert!(st.required && st.granted);
+        // 没发现任何目标：放行，由实际补丁步骤报真相
+        let st = summarize_probe(&[], false);
+        assert!(st.required && st.granted);
+        // 多个目标中只要有一个被拒就要拦
+        let blocked = summarize_probe(
+            &[
+                (PathBuf::from("/a/main.js"), None),
+                (PathBuf::from("/b/main.js"), Some(std::io::ErrorKind::PermissionDenied)),
+            ],
+            false,
+        );
+        assert!(!blocked.granted);
+        assert!(blocked.target.ends_with("/b/main.js"));
+    }
+
+    #[test]
+    fn app_management_denied_error_carries_stable_prefix() {
+        let e = format!("{}{}", APP_MANAGEMENT_DENIED, app_management_hint());
+        assert!(e.starts_with("APP_MANAGEMENT_DENIED:"));
     }
 }

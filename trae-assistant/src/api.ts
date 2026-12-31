@@ -123,3 +123,10 @@ export const enableCreditBriefing = () =>
 
 /** 后台每小时固化出新的时条目时后端发的通知（payload: { hours: number }） */
 export const BRIEFING_SEALED_EVENT = "credit-briefing-sealed";
+
+/** macOS：开启接管前无损预检「App 管理」写权限（只 open 不写，不改客户端任何文件） */
+export const checkTakeoverPermission = () =>
+  invoke<import("./types").AppPermissionStatus>("check_takeover_permission");
+
+/** 打开 macOS「App 管理」授权面板（深链，仅 macOS 可用） */
+export const openAppManagement = () => invoke<void>("open_app_management");

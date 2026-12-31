@@ -483,6 +483,34 @@ pub fn open_external(url: String) -> Result<(), String> {
     oauth::open_in_browser(&url)
 }
 
+/// 接管前预检 macOS「App 管理」写权限（无损探测，不写不改客户端文件；非 macOS 恒放行）。
+#[tauri::command]
+pub fn check_takeover_permission() -> crate::patch::AppPermissionStatus {
+    crate::patch::app_permission_status()
+}
+
+/// 直达 macOS「App 管理」授权面板（深链写死，不经过 `open_external` 白名单放宽）。
+#[tauri::command]
+pub fn open_app_management() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        const PANE: &str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppBundles";
+        let status = std::process::Command::new("open")
+            .arg(PANE)
+            .status()
+            .map_err(|e| format!("打开 App 管理设置失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("打开 App 管理设置失败（状态 {status}）"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("「App 管理」是 macOS 专有的授权项，当前系统不需要这一步。".to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 智能接管：本地反代 + Trae CN 端点覆盖（一体开关）
 // ---------------------------------------------------------------------------
@@ -789,6 +817,13 @@ fn enable_endpoint(dir: PathBuf) -> Result<TakeoverStatus, String> {
     let port = s.takeover_port;
     let endpoint_base = crate::endpoint::base_url(port);
     let targets = resolve_targets()?;
+
+    // macOS：写 Trae CN 应用包受「App 管理」TCC 管辖。开启前先无损预检，不过就拦住并给出引导
+    // —— 否则用户看到的是「拨了开关、马上弹回去」，而后面正式打补丁时还会先清空日志。
+    let perm = crate::patch::app_permission_status();
+    if perm.required && !perm.granted {
+        return Err(format!("{}{}", crate::patch::APP_MANAGEMENT_DENIED, perm.detail));
+    }
 
     // 0) **开启接管 = 新的一本账** ⇒ 两种日志一起清空（用户日志 + 诊断日志）。
     //

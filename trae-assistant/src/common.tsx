@@ -60,6 +60,18 @@ export function needsRelogin(rtExpiresAt?: number | null): boolean {
 }
 
 /**
+ * 凭证是否已失效：被官方判死（`invalidated_at`）或续签链已过期（需重新登录）。
+ * 本机账号的续签链字段叫 `refresh_expires_at`，云端条目叫 `rt_expires_at`，两个都认。
+ */
+export function isAccountDead(a: {
+  invalidated_at?: number | null;
+  rt_expires_at?: number | null;
+  refresh_expires_at?: number | null;
+}): boolean {
+  return a.invalidated_at != null || needsRelogin(a.rt_expires_at ?? a.refresh_expires_at);
+}
+
+/**
  * 积分展示：最多两位小数、不留尾随 0。
  *
  * 接口给的是 `805.14000097` 这种精度，直接铺进表格既挤又会把列宽撑爆；

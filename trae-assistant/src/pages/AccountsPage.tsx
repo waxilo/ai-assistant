@@ -18,6 +18,7 @@ import {
   formatCredits,
   maskToken,
   needsRelogin,
+  isAccountDead,
   tokenCountdown,
 } from "../common";
 import { brokerCloudSnapshot, brokerRestoreAccount, brokerSyncNow } from "../api";
@@ -764,8 +765,9 @@ function AccountsPage({
                   .filter(Boolean)
                   .join(" · ");
                 const busyOne = busyIds.has(a.id);
+                const dead = isAccountDead(a);
                 return (
-                  <tr key={a.id}>
+                  <tr key={a.id} className={dead ? "row-dead" : undefined}>
                     <td>
                       <AccountCell
                         name={a.name}
@@ -843,7 +845,11 @@ function AccountsPage({
                       {/* 自动续签的可见证据：到期时间被推远了就是续上了。没有按钮之后，
                           这一列就是唯一的反馈 —— 所以「未知」必须显式说出来，否则会有一个
                           「永远不续、界面上又看不出来」的沉默账号。 */}
-                      {texpCount !== null ? (
+                      {dead ? (
+                        <span className="sub bad" title="凭证已失效（被官方判死或续签链已过期）">
+                          凭证失效
+                        </span>
+                      ) : texpCount !== null ? (
                         <span
                           className={`sub${texpCls}`}
                           title={
@@ -1056,8 +1062,9 @@ function CloudAccountsDialog({
                     const local = localAccounts.find((x) => accountKey(x) === a.key);
                     const cr = local ? creditsOf(local, statuses) : null;
                     const tok = tokenCountdown(a.expires_at);
+                    const dead = isAccountDead(a);
                     return (
-                      <tr key={a.key}>
+                      <tr key={a.key} className={dead ? "row-dead" : undefined}>
                         <td>
                           <AccountCell name={a.name} phone={a.phone} />
                         </td>
@@ -1071,7 +1078,11 @@ function CloudAccountsDialog({
                           )}
                         </td>
                         <td>
-                          {needsRelogin(a.rt_expires_at) ? (
+                          {a.invalidated_at != null ? (
+                            <span className="sub bad" title="凭证已被官方判死（上游 401）">
+                              凭证失效
+                            </span>
+                          ) : needsRelogin(a.rt_expires_at) ? (
                             <span className="sub bad" title="登录已失效，需重新登录">
                               需重新登录
                             </span>

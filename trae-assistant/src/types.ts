@@ -8,6 +8,8 @@ export interface Account {
   refresh_token?: string | null;
   expires_at?: number | null;
   refresh_expires_at?: number | null;
+  /** 凭证被官方判死（上游返回 401 后标记）的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   device_id?: string | null;
   machine_id?: string | null;
   created_at: string;
@@ -222,6 +224,8 @@ export interface CloudAccount {
   expires_at: number | null;
   rt_expires_at: number | null;
   updated_at: number | null;
+  /** 凭证被官方判死的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   /** 只在「已删除」里出现 */
   deleted_at: number | null;
 }
@@ -453,4 +457,18 @@ export interface DayEntry {
   hours: HourEntry[];
   /** 当天各账号的合计（由时条目相加而来，按消耗降序） */
   accounts: BriefAccount[];
+}
+
+/** macOS「App 管理」权限预检结果（非 macOS 平台 required=false、granted=true） */
+export interface AppPermissionStatus {
+  /** 当前平台是否要求 App 管理权限 */
+  required: boolean;
+  /** 是否已具备对客户端补丁文件的写权限 */
+  granted: boolean;
+  /** 本助手当前包是否为 ad-hoc 签名（ad-hoc 每次换包/升级后需重新授权） */
+  adhoc_signed: boolean;
+  /** 探测目标（首个被拒文件或说明） */
+  target: string;
+  /** 人类可读结论或引导说明 */
+  detail: string;
 }

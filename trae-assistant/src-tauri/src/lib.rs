@@ -142,6 +142,9 @@ pub fn run() {
             });
             // 系统托盘：后台常驻入口
             tray::setup(app.handle()).expect("初始化系统托盘失败");
+            // 统一决定启动窗口显隐：更新前在后台（静默更新重启）则保持托盘后台；
+            // 普通启动或更新前窗口开着则恢复显示。配置默认 visible:false，这里之前全程不闪窗。
+            tray::apply_startup_window_state(app.handle());
             Ok(())
         })
         // 关闭窗口 = 隐藏到托盘，进程常驻
@@ -172,6 +175,8 @@ pub fn run() {
             commands::oauth_start,
             commands::oauth_poll,
             commands::open_external,
+            commands::check_takeover_permission,
+            commands::open_app_management,
             commands::takeover_status,
             commands::takeover_enable,
             commands::takeover_disable,

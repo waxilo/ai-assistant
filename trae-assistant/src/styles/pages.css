@@ -1072,3 +1072,47 @@ input.port-input:disabled {
     display: none;
   }
 }
+
+/* 提示条：权限 / 环境类常驻提示（warn 表示「有东西挡着路」） */
+.status-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.status-banner > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+.status-banner > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.status-banner strong {
+  font-size: var(--fs-body);
+  font-weight: 650;
+  color: var(--text);
+}
+.status-banner span {
+  font-size: var(--fs-cap);
+  color: var(--muted);
+  line-height: 1.6;
+}
+.status-banner.ok {
+  border-color: var(--ok-line);
+  background: var(--ok-soft-2);
+}
+.status-banner.ok > svg {
+  color: var(--ok-d);
+}
+.status-banner.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft-2);
+}
+.status-banner.warn > svg {
+  color: var(--warn-d);
+}

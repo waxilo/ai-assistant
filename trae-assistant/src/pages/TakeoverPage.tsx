@@ -1,17 +1,27 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   getTakeoverStatus,
   enableTakeover,
   disableTakeover,
   takeoverEvents,
   clearTakeoverEvents,
+  checkTakeoverPermission,
+  openAppManagement,
 } from "../api";
-import type { Account, JournalEvent, TakeoverStatus, Settings } from "../types";
+import type {
+  Account,
+  AppPermissionStatus,
+  JournalEvent,
+  TakeoverStatus,
+  Settings,
+} from "../types";
 import { AccountCell, formatCredits, mmdd, type Toast } from "../common";
 import Switch from "../components/Switch";
 import { Dialog } from "../components/Dialog";
 import {
   IconAlertCircle,
+  IconAlertTriangle,
   IconChevron,
   IconShield,
   IconTrash,
@@ -211,6 +221,44 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
   const [billingOpen, setBillingOpen] = useState(false);
   /** 弹窗里的勾选草稿：点「保存」才写设置，取消则原样丢弃。 */
   const [draft, setDraft] = useState<Set<string>>(new Set());
+  // macOS「App 管理」事前预检：进页面先测一次；缺失即给常驻提示条，开启前不过则弹引导弹窗
+  const isMac = navigator.userAgent.includes("Mac");
+  const [permBanner, setPermBanner] = useState(false);
+  const [permDialog, setPermDialog] = useState<AppPermissionStatus | null>(null);
+  const [permChecking, setPermChecking] = useState(false);
+
+  useEffect(() => {
+    if (!isMac) return;
+    void checkTakeoverPermission()
+      .then((p) => setPermBanner(p.required && !p.granted))
+      .catch(() => {});
+  }, [isMac]);
+
+  /** 重新探测权限（弹窗按钮 / 从系统设置切回窗口获得焦点时调用） */
+  const recheckPerm = useCallback(async () => {
+    setPermChecking(true);
+    try {
+      const p = await checkTakeoverPermission();
+      setPermDialog(p);
+      setPermBanner(p.required && !p.granted);
+      if (p.granted) {
+        notify({ kind: "ok", text: "App 管理权限已具备，可以开启接管了" });
+      }
+      return p;
+    } catch (e) {
+      notify({ kind: "err", text: String(e) });
+      return null;
+    } finally {
+      setPermChecking(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (!permDialog || permDialog.granted) return;
+    const onFocus = () => void recheckPerm();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [permDialog, recheckPerm]);
 
   useEffect(() => setPortDraft(String(port)), [port]);
 
@@ -364,6 +412,15 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
     setBusy(true);
     setError(null);
     try {
+      if (checked && isMac) {
+        // macOS 开启前先过权限预检：不过直接弹引导（不调 enableTakeover、不动开关）
+        const p = await checkTakeoverPermission();
+        setPermBanner(p.required && !p.granted);
+        if (p.required && !p.granted) {
+          setPermDialog(p);
+          return;
+        }
+      }
       if (checked) {
         const r = await enableTakeover();
         setStCached(r);
@@ -376,8 +433,23 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
         notify({ kind: "ok", text: "已恢复官方直连，补丁也已还原。" });
       }
     } catch (e) {
-      // 失败必须留在页面上（toast 会消失），否则开关弹回去却没说为什么
-      setError(String(e));
+      const msg = String(e);
+      const marker = "APP_MANAGEMENT_DENIED:";
+      const idx = msg.indexOf(marker);
+      if (checked && idx >= 0) {
+        // 后端兜底预检拦截（例如预检与执行之间权限被撤）
+        setPermBanner(true);
+        setPermDialog({
+          required: true,
+          granted: false,
+          adhoc_signed: false,
+          target: "",
+          detail: msg.slice(idx + marker.length),
+        });
+      } else {
+        // 失败必须留在页面上（toast 会消失），否则开关弹回去却没说为什么
+        setError(msg);
+      }
     } finally {
       setBusy(false);
       void load();
@@ -441,6 +513,20 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
 
   return (
     <>
+      {isMac && permBanner && (
+        <div className="status-banner warn" style={{ marginBottom: 10 }}>
+          <IconAlertTriangle size={18} />
+          <div>
+            <strong>尚未获得 macOS「App 管理」权限，无法开启接管</strong>
+            <span>
+              接管需要修改 Trae CN 应用包内的 main.js 补丁。请先开启「App 管理」权限并重启本助手完成授权生效（不会弹系统授权框）。
+            </span>
+          </div>
+          <button className="btn" onClick={() => void checkTakeoverPermission().then(setPermDialog)}>
+            去授权
+          </button>
+        </div>
+      )}
       {/* ── 控制区：一个开关 + 一个端口 + 哪些账号参与扣费。没有别的控件，也没有复述状态的文字 ── */}
       <section className={`card hero${live ? " live" : ""}`}>
         <div className="hero-top">
@@ -638,6 +724,75 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
           </ul>
         )}
       </section>
+
+      {permDialog && !permDialog.granted && (
+        <Dialog
+          size="md"
+          tone="warn"
+          icon={<IconShield size={16} />}
+          title="需要先开启「App 管理」权限"
+          subtitle="开启前预检未通过：当前还没有修改 Trae CN 应用包内文件的权限（macOS 不会自动弹授权框）。"
+          label="开启 App 管理权限"
+          onClose={() => setPermDialog(null)}
+          tools={
+            <button
+              className="btn"
+              disabled={permChecking}
+              title="macOS 会缓存进程的权限判定；在系统设置里开了开关但仍检测不到时，重启本助手即可"
+              onClick={() => void relaunch()}
+            >
+              重启本助手
+            </button>
+          }
+          footer={
+            <>
+              <button className="btn" disabled={permChecking} onClick={() => void recheckPerm()}>
+                {permChecking ? "检测中…" : "重新检测权限"}
+              </button>
+              <button
+                className="btn primary"
+                onClick={() =>
+                  void openAppManagement().then(
+                    () =>
+                      notify({
+                        kind: "ok",
+                        text: "已打开「App 管理」：开启 TraeAssistant 后切回本窗口会自动重检",
+                      }),
+                    (e) => notify({ kind: "err", text: String(e) })
+                  )
+                }
+              >
+                打开 App 管理
+              </button>
+            </>
+          }
+        >
+          <div style={{ display: "grid", gap: 10, fontSize: 13, lineHeight: 1.7 }}>
+            <ol style={{ margin: 0, paddingLeft: 20 }}>
+              <li>
+                点右下角「<strong>打开 App 管理</strong>」，在列表找到 <strong>TraeAssistant</strong>{" "}
+                并把开关打开。
+              </li>
+              <li>
+                列表里找不到：点「+」选择 <code>/Applications/TraeAssistant.app</code> 添加。
+              </li>
+              <li>
+                <strong>开关已经是打开的</strong>：先关掉再打开（或点「−」删掉再点「+」重加），确保系统按当前应用包的哈希重新授权。
+              </li>
+              <li>切回本窗口会自动重新检测；通过后关闭本弹窗，再拨动接管开关即可。</li>
+            </ol>
+            {permDialog.adhoc_signed && (
+              <div className="status-banner warn" style={{ margin: 0 }}>
+                <IconAlertTriangle size={16} />
+                <div>
+                  <strong>当前是 ad-hoc 签名包</strong>
+                  <span>系统按文件哈希（cdhash）授权，以后每次版本更新或替换二进制后哈希都会变，需要重新开关一次授权。</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </Dialog>
+      )}
     </>
   );
 }
