@@ -789,3 +789,11 @@ details summary {
   gap: 12px;
   padding-top: 4px;
 }
+
+/* macOS：原生红绿灯（titleBarStyle: Overlay）——隐藏自绘按钮并避让 */
+.titlebar.mac {
+  padding-left: 78px;
+}
+.titlebar.mac .winbtns {
+  display: none;
+}

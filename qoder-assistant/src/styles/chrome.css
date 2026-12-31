@@ -69,6 +69,15 @@
   color: #fff;
 }
 
+/* ── macOS：原生红绿灯（titleBarStyle: Overlay）──────────────
+   隐藏自绘窗口按钮，左侧留出红绿灯的横向空间 */
+.titlebar.mac {
+  padding-left: 78px;
+}
+.titlebar.mac .win-btns {
+  display: none;
+}
+
 /* ── 侧边导航栏：悬浮的白色玻璃卡 ──────────────────────────── */
 .sidebar {
   flex: 0 0 224px;

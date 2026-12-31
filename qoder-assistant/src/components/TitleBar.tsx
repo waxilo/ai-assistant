@@ -21,6 +21,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 export function TitleBar() {
   const win = getCurrentWindow();
   const [maximized, setMaximized] = useState(false);
+  // macOS 用原生红绿灯（标题栏 Overlay），隐藏自绘的最小化/最大化/关闭
+  const isMac = /Mac/i.test(navigator.userAgent);
 
   useEffect(() => {
     let alive = true;
@@ -34,7 +36,7 @@ export function TitleBar() {
   }, [win]);
 
   return (
-    <div className="titlebar">
+    <div className={isMac ? "titlebar mac" : "titlebar"}>
       <div className="titlebar-drag" data-tauri-drag-region />
       <div className="win-btns">
         <button className="win-btn" title="最小化" onClick={() => void win.minimize()}>
