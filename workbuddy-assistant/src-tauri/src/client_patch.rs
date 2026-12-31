@@ -336,6 +336,9 @@ pub fn summarize_probe(
 /// 当前助手 `.app` 是否 ad-hoc 签名（只读 `codesign -dv` 的 stderr，不修改任何文件）。
 #[cfg(target_os = "macos")]
 fn self_is_adhoc_signed() -> bool {
+    // 签名属性在进程生命周期内不变：缓存一次，避免每次权限预检都 spawn 一次 codesign
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -353,6 +356,7 @@ fn self_is_adhoc_signed() -> bool {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stderr).contains("adhoc"))
         .unwrap_or(false)
+    })
 }
 
 /// 对目录做写权限探测：创建一个空探针文件并立即删除（不留痕）。

@@ -549,7 +549,9 @@ export function TakeoverPage({
         (rlFailover ? "" : " · 不换号");
 
   /** 状态副文案 */
-  const stateText = live
+  const stateText = busy || hooksBusy
+    ? "正在重启 WorkBuddy…"
+    : live
     ? "接管生效中，对话正按备选账号扣费"
     : stealth?.installed
     ? "状态异常：关闭开关即可恢复直连"

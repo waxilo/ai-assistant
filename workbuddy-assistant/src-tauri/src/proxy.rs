@@ -61,7 +61,7 @@ const STICKY_TTL: Duration = Duration::from_secs(30 * 60);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// 配置（接管开关 / 端口）轮询间隔。比 accept 轮询慢得多：每轮 accept 都去读一次
 /// settings.json 纯属磁盘浪费，而开关变更晚 0.5s 生效完全无感
-const CONFIG_POLL: Duration = Duration::from_millis(500);
+const CONFIG_POLL: Duration = Duration::from_millis(100);
 /// 客户端请求头读取时限（读空闲）：连上了却迟迟不发完整请求就放弃。
 /// 注意它只在**阻塞** socket 上生效（`SO_RCVTIMEO` 对非阻塞 socket 无效）——见 `configure_conn`
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -524,6 +524,32 @@ pub(crate) fn restore_client_patch(dir: &std::path::Path) -> usize {
     n
 }
 
+/// 配置变更唤醒：`accounts::save_settings` 落盘后递增代数并 notify，
+/// 监督线程立即醒来重读配置（不必等轮询间隔）。
+static CONFIG_SIGNAL: (std::sync::Mutex<u64>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// 叫醒监督线程：设置已落盘，按新配置立即启停/换端口
+pub fn notify_config_change() {
+    let (lock, cv) = &CONFIG_SIGNAL;
+    let mut gen = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *gen = gen.wrapping_add(1);
+    cv.notify_all();
+}
+
+/// 等一次配置变更（或超时兜底），返回看到的代数
+fn wait_config_change(seen: u64, timeout: Duration) -> u64 {
+    let (lock, cv) = &CONFIG_SIGNAL;
+    let g = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if *g != seen {
+        return *g;
+    }
+    let (g, _) = cv
+        .wait_timeout(g, timeout)
+        .unwrap_or_else(|p| p.into_inner());
+    *g
+}
+
 /// 监督线程：按设置启停 / 换端口重绑，并负责接管端点的装卸与心跳。
 ///
 /// 必须先成功监听，再安装端点。否则端口被占时会把 WorkBuddy 指向无人监听的地址。
@@ -535,6 +561,7 @@ pub fn spawn(app: tauri::AppHandle) {
 
         let mut installed_port: Option<u16> = None;
         let mut disabled_cleaned = false;
+        let mut config_gen = 0u64;
         // product 配置层纠偏器：官方 config.fetch 会把带 endpoint 的 product 配置
         // 刷回官方地址（该字段压过 env 覆盖，是对话绕过接管的根因）。桌面端还会
         // 自己给 CLI 设 ACC_PRODUCT_CONFIG_PATH 指向它刚刷的文件，用户级 env 压不过
@@ -571,7 +598,8 @@ pub fn spawn(app: tauri::AppHandle) {
                     crate::client_patch::mark_cleared();
                     disabled_cleaned = true;
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                // 配置落盘会立即 notify；500ms 只是兜底（例如外部直接改文件）
+                config_gen = wait_config_change(config_gen, Duration::from_millis(500));
                 continue;
             }
 

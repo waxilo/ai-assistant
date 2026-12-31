@@ -475,7 +475,10 @@ pub fn load_settings(dir: &Path) -> Settings {
 
 pub fn save_settings(dir: &Path, settings: &Settings) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    write_atomic(&settings_file(dir), &serde_json::to_string_pretty(settings)?)
+    write_atomic(&settings_file(dir), &serde_json::to_string_pretty(settings)?)?;
+    // 叫醒反代监督线程立即按新配置启停/换端口，不必等下一轮轮询
+    crate::proxy::notify_config_change();
+    Ok(())
 }
 
 /// 把账号/设置文件权限设为 0600（仅当前用户可读写）。

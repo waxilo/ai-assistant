@@ -1325,6 +1325,9 @@ fn quit_workbuddy_and_wait() -> Result<usize, String> {
     // 退出前先把「真实 exe 装在哪」抓下来 —— 重开时不再依赖写死的安装路径
     // （别人的机器上客户端可能不在 %LOCALAPPDATA%\Programs\WorkBuddy）。
     crate::install::capture_running_exe();
+    // 长驻 CLI host 扫描（PowerShell CIM，约 1s）与结束主进程互不依赖：并行跑，
+    // 把这段耗时重叠掉，不必等主进程退完才开始扫。
+    let cli_scan = std::thread::spawn(kill_wb_cli_hosts);
     // **不加 /t**（与 trae 的实测定论一致）：Chromium 的 helper 收不到关闭消息，
     // /t 会让 taskkill 卡在「一个或多个子进程仍在运行」上，反而一个都退不掉。
     let out = hidden("taskkill")
@@ -1350,13 +1353,24 @@ fn quit_workbuddy_and_wait() -> Result<usize, String> {
     }
     // 桌面端已退出，但长驻 CLI host（旧版客户端）会被孤儿化继续存活——必须显式收割，
     // 否则它带着旧的环境变量继续服务对话，接管开关对它永远不生效。
-    Ok(kill_wb_cli_hosts())
+    Ok(cli_scan.join().unwrap_or(0))
 }
 
 /// 杀掉命令行里带客户端安装根 `cli/` 的 node 进程（旧版的长驻 CLI host）。
 /// 只认 node.exe 且排除 `resources\extensions\`（那些是常驻扩展服务，不是对话 host）。
 #[cfg(target_os = "windows")]
 fn kill_wb_cli_hosts() -> usize {
+    // 先花几十毫秒问一次 tasklist：没有 node.exe 就完全不必启动 PowerShell
+    let has_node = hidden("tasklist")
+        .args(["/FI", "IMAGENAME eq node.exe", "/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("node.exe"))
+        .unwrap_or(true);
+    if !has_node {
+        return 0;
+    }
     let script = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*app.asar.unpacked*cli*' -and $_.CommandLine -notlike '*\\\\resources\\\\extensions\\\\*' } | ForEach-Object { $_.ProcessId }";
     let Ok(out) = hidden("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -1398,18 +1412,15 @@ fn kill_wb_cli_hosts() -> usize {
 /// - 桌面端退出后 daemon / sidecar 未必同步退出，单独留 15s 干等也会误报超时。
 ///
 /// 用户在前端确认框里已同意「重启会关闭客户端、请先保存未提交输入」。这里统一对
-/// 主进程/sidecar/daemon（`WORKBUDDY_CORE_PATTERN`）与长驻 CLI host 一起：
-/// SIGTERM 3 秒自退窗口 → 未退的 SIGKILL → 再等 5 秒确认消失（`pgrep` 自动排除僵尸）。
+/// 主进程/sidecar/daemon（`WORKBUDDY_CORE_PATTERN`）与长驻 CLI host 一起**直接 SIGKILL**：
+/// 桌面端的 `before-quit` 会 `preventDefault()`，SIGTERM 的 3 秒宽限必然等满
+/// （2026-12-31 实测），与 trae「一律强杀」口径对齐，省掉这 3 秒。
+/// 再等 5 秒确认消失（`pgrep` 自动排除僵尸）。
 /// 返回值仍是「终止的长驻 CLI host 数」，供接管日志原样引用。
 #[cfg(not(target_os = "windows"))]
 fn quit_workbuddy_and_wait() -> Result<usize, String> {
     const PATTERNS: &[&str] = &[WORKBUDDY_CORE_PATTERN, WORKBUDDY_CLI_HOST_PATTERN];
     let hosts_killed = process_pids(WORKBUDDY_CLI_HOST_PATTERN).len();
-
-    signal_processes(PATTERNS, "");
-    if wait_processes_gone(PATTERNS, std::time::Instant::now() + std::time::Duration::from_secs(3)) {
-        return Ok(hosts_killed);
-    }
 
     signal_processes(PATTERNS, "-9");
     if wait_processes_gone(PATTERNS, std::time::Instant::now() + std::time::Duration::from_secs(5)) {
@@ -1456,21 +1467,6 @@ fn open_workbuddy() -> Result<(), String> {
     } else {
         Err(format!("启动 WorkBuddy 失败（状态 {status}）"))
     }
-}
-
-pub(crate) fn restart_workbuddy_process(app: &AppHandle) -> Result<(), String> {
-    let hosts_killed = quit_workbuddy_and_wait()?;
-    open_workbuddy()?;
-    if let Ok(dir) = try_data_dir(app) {
-        crate::stealth::journal_append(
-            &dir,
-            "restart_workbuddy",
-            &format!(
-                "WorkBuddy 已重启；长驻 CLI host 终止 {hosts_killed} 个（重生后按当前接管状态取端点）"
-            ),
-        );
-    }
-    Ok(())
 }
 
 fn normalize_settings(mut settings: Settings) -> Result<Settings, String> {
@@ -1573,7 +1569,15 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
                 return Err(crate::client_patch::permission_denied_error(&perm.detail));
             }
             accounts::save_settings(&dir, &next).map_err(|e| e.to_string())?;
-            if !wait_for_takeover(&home, &dir, next.proxy_port) {
+            // 退出客户端 与 「等反代/端点/客户端补丁就绪」互不依赖：并行执行，
+            // 把退出等待（Windows 约 0.5s、macOS 强杀约 0.3s）与就绪等待重叠掉。
+            let quit = was_running.then(|| std::thread::spawn(quit_workbuddy_and_wait));
+            let ready = wait_for_takeover(&home, &dir, next.proxy_port);
+            let quit_res = quit.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("退出 WorkBuddy 的线程异常终止".to_string()))
+            });
+            if !ready {
                 // ⚠️ 回滚是一条要报告的路径（修 4）：下面那句「已回滚」是**承诺**，
                 // 回滚写盘失败时磁盘上留着的还是「已开启」那一版 —— 开关与事实长期相反，
                 // 而用户以为已经退回原样。所以这句文案必须跟着事实变。
@@ -1581,14 +1585,36 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
                 let _ = crate::stealth::uninstall(&home, &dir);
                 // 端口没真正接管成功，客户端也不能留在「指向反代」的形态
                 crate::proxy::restore_client_patch(&dir);
+                // 并行退出可能已经把客户端关掉了：失败回滚后要把它拉回来
+                if was_running {
+                    let _ = open_workbuddy();
+                }
                 return Err(format!(
                     "接管未能在限定时间内就绪（监听 127.0.0.1:{} / 端点写入 / 客户端补丁任一层未完成），\
                      请检查端口是否被占用或被安全软件拦截。{rb}",
                     next.proxy_port
                 ));
             }
+            let hosts_killed = match quit_res {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => {
+                    // 客户端没退干净：接管状态回滚，避免开关与事实相反
+                    let rb = rollback_note(accounts::save_settings(&dir, &old));
+                    let _ = crate::stealth::uninstall(&home, &dir);
+                    crate::proxy::restore_client_patch(&dir);
+                    return Err(format!("{e}{rb}"));
+                }
+                None => 0,
+            };
             if was_running {
-                restart_workbuddy_process(app)?;
+                open_workbuddy()?;
+                crate::stealth::journal_append(
+                    &dir,
+                    "restart_workbuddy",
+                    &format!(
+                        "WorkBuddy 已重启；长驻 CLI host 终止 {hosts_killed} 个（重生后按当前接管状态取端点）"
+                    ),
+                );
             }
         }
         (true, false) => {
@@ -1656,7 +1682,9 @@ pub(crate) fn apply_settings_inner(app: &AppHandle, settings: Settings) -> Resul
     Ok(next)
 }
 
-#[tauri::command]
+/// 同步命令会占住主线程（期间界面冻结）：改 async 在后台线程跑，
+/// 重启 WorkBuddy 期间界面仍能刷新并显示「正在重启…」。
+#[tauri::command(async)]
 pub fn apply_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
     apply_settings_inner(&app, settings)
 }
@@ -1689,7 +1717,7 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, Str
 ///
 /// 失败回滚：客户端配置改了而设置落盘失败时，把客户端配置退回原状态再重开；
 /// 不然界面开关与磁盘上 settings.json 各说各话，下次保存谁覆盖谁都不对。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_security_hooks(app: AppHandle, disabled: bool) -> Result<Settings, String> {
     let dir = data_dir(&app);
     let home = dirs::home_dir().ok_or_else(|| "无法定位家目录".to_string())?;
