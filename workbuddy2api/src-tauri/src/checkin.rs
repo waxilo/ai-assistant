@@ -189,7 +189,7 @@ async fn post_checkin(
         .and_then(|d| d.get("streak_days"))
         .and_then(|v| v.as_i64());
     // 签到响应里的 `credit` 是**本次获得**（已记在 credit 字段），不是余额；
-    // 余额统一由 fetch_credits 单独查询，这里刻意留空避免把 100 当成余额显示。
+    // 余额统一由 do_checkin 里的 fetch_resource_view 单独查询，这里刻意留空避免把 100 当成余额显示。
 
     let outcome = classify(http_ok, code, &msg);
     Ok(CheckinRecord {
@@ -339,14 +339,14 @@ fn extract_total_credits(data: &Value) -> Option<f64> {
     None
 }
 
-/// 查一次剩余积分：主用 `get-user-resource`，取不到再退 `checkin-status`（都在视图里）。
+/// `do_checkin` 的完整返回：签到记录 + 顺手读到的积分视图（成功路径才有）。
 ///
-/// 全程 best-effort：网络错误 / 非 JSON / 字段缺失都返回 None，绝不影响签到主流程。
-///
-/// 与 [`fetch_resource_view`] 是同一个请求：签到这条路径只要汇总值，但走的仍是
-/// 「唯一入口」，不另造一套解析。
-async fn fetch_credits(client: &reqwest::Client, host: &str, token: &str) -> Option<f64> {
-    fetch_resource_view(client, host, token).await.credits
+/// 视图带着**完整** [`ResourceView`]（余额 + 逐包明细 + 最早过期时间），调用方直接交给
+/// [`crate::credit_pool::record_view`] 写进积分缓存池 —— 积分不再经 `CheckinRecord.balance`
+/// 中转回搬，也不在签到这一层截断成「只剩汇总值」。
+pub struct CheckinOutcome {
+    pub rec: CheckinRecord,
+    pub view: Option<ResourceView>,
 }
 
 /// 单个字段取值：优先 `*Precise`（接口给的是带小数的字符串），再退整数型字段。
@@ -387,8 +387,8 @@ pub struct ResourceView {
 /// 清除必须以「真的读到积分」为准 —— 网络/解析失败（`auth_rejected == false` 且读不到）
 /// 既不记也不清，「不知道」不下结论。`broker::adopt` 的失效抢救规则消费这个标记：
 /// 本机已判死 + 池里那份与本地不同 → 无条件换血（2026-10-08「本地死票锁死」事故的主修）。
-pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
-    if view.auth_rejected {
+pub fn apply_liveness(account: &mut Account, credits: Option<f64>, auth_rejected: bool) -> bool {
+    if auth_rejected {
         // 官方亲自 401：这张票在哪个绑池机器上都不能再用了 —— 异步上报云端判死
         crate::broker::report_invalid_token_bg(&account.token);
         if account.invalidated_at.is_none() {
@@ -397,7 +397,7 @@ pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
         }
         return false;
     }
-    if view.credits.is_some() && account.invalidated_at.is_some() {
+    if credits.is_some() && account.invalidated_at.is_some() {
         account.invalidated_at = None;
         return true;
     }
@@ -550,7 +550,7 @@ pub async fn fetch_resource_view(
 }
 
 /// 对一个账号执行签到：遍历候选 host，命中明确结果即返回。
-pub async fn do_checkin(account: &Account, default_base: &str) -> CheckinRecord {
+pub async fn do_checkin(account: &Account, default_base: &str) -> CheckinOutcome {
     let hosts = candidate_hosts(&account.token, account.base_url.as_deref(), default_base);
     let client = crate::http::api_client();
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -572,13 +572,17 @@ pub async fn do_checkin(account: &Account, default_base: &str) -> CheckinRecord 
                     let mut r = rec;
                     r.at = now.clone();
                     r.host = Some(host.clone());
-                    // 签到响应不带余额，单独查一次（best-effort，失败就留空）
+                    // 签到响应不带余额，单独查一次完整资源视图（best-effort，失败就留空）。
+                    // 这份 view 由调用方写进积分缓存池 —— 它是本次签到读数的唯一落点。
+                    let mut view: Option<ResourceView> = None;
                     if r.balance.is_none() {
-                        if let Some(b) = fetch_credits(&client, host, &account.token).await {
-                            r.balance = Some(b);
+                        let v = fetch_resource_view(&client, host, &account.token).await;
+                        r.balance = v.credits;
+                        if v.credits.is_some() {
+                            view = Some(v);
                         }
                     }
-                    return r;
+                    return CheckinOutcome { rec: r, view };
                 }
                 Ok(rec) => {
                     // 返回了但无法判定为成功/已签/活动未开，记录文案并尝试下一个 host
@@ -592,19 +596,22 @@ pub async fn do_checkin(account: &Account, default_base: &str) -> CheckinRecord 
         }
     }
 
-    CheckinRecord {
-        success: false,
-        already: false,
-        inactive: false,
-        message: last_unknown
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "所有候选 host 均请求失败".to_string()),
-        code: None,
-        credit: None,
-        balance: None,
-        streak: None,
-        host: None,
-        at: now,
+    CheckinOutcome {
+        rec: CheckinRecord {
+            success: false,
+            already: false,
+            inactive: false,
+            message: last_unknown
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "所有候选 host 均请求失败".to_string()),
+            code: None,
+            credit: None,
+            balance: None,
+            streak: None,
+            host: None,
+            at: now,
+        },
+        view: None,
     }
 }
 
@@ -980,7 +987,7 @@ mod tests {
             .clone()
             .unwrap_or_else(|| "https://www.workbuddy.cn".to_string());
         let client = crate::http::api_client();
-        let credits = fetch_credits(&client, &host, &a.token).await;
+        let credits = fetch_resource_view(&client, &host, &a.token).await.credits;
         println!("[{host}] 剩余积分={credits:?}");
         assert!(credits.is_some(), "应能解析出剩余积分");
     }

@@ -128,7 +128,7 @@ pub struct AccountView {
 impl AccountView {
     /// 给一个账号配上它当前的积分读数与来源。
     pub fn of(account: Account, dir: &Path) -> Self {
-        let credits = ledger::store(dir).fact_of(&account.id);
+        let credits = crate::credit_pool::fact(dir, &account.id);
         let origin = crate::broker::origin_of(&account);
         let on_cloud = crate::broker::on_cloud(&account);
         AccountView {

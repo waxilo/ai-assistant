@@ -10,6 +10,7 @@ mod broker;
 // 上游模型清单整理（能聊天的有哪些、按价格排序）—— 见 catalog.rs
 mod catalog;
 mod checkin;
+mod credit_pool;
 // 一键接入 Codex：改写它的 config.toml + 生成模型目录（见 codex.rs）
 mod codex;
 // 重启 Codex 桌面应用（接入/断开后不重启不生效）

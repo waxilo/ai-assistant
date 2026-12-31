@@ -39,18 +39,14 @@
 //!   每次都把 streak +1 指数翻倍，是「全池被推到 2h 封顶」的元凶。
 
 use crate::accounts;
-use crate::checkin::fetch_resource_view;
 use crate::commands;
+use crate::credit_pool;
 use crate::ledger;
 use chrono;
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::Duration;
-
-/// 积分快照缓存时长：路由决策不必每次都打资源接口
-const SNAPSHOT_TTL: Duration = Duration::from_secs(600);
 
 /// 选号时"顺手补拉积分快照"用的客户端：与签到 / 刷新**同一套身份**，并强制直连。
 ///
@@ -727,20 +723,6 @@ fn pick_index(ids: &[String], infos: &[ledger::CreditFact]) -> Option<usize> {
     best.or(if ids.is_empty() { None } else { Some(0) })
 }
 
-/// 台账里的积分读数是否过期（决定要不要重新打资源接口）。
-fn snapshot_stale(at: Option<&str>) -> bool {
-    let Some(at) = at else { return true };
-    match chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|t| t.and_local_timezone(chrono::Local).single())
-    {
-        Some(t) => {
-            chrono::Local::now().timestamp() - t.timestamp() >= SNAPSHOT_TTL.as_secs() as i64
-        }
-        None => true,
-    }
-}
-
 /// 扣费候选集过滤（纯函数）：设置里勾了谁，谁才有资格被扣费。
 ///
 /// - 勾选列表为空 = 不限制；
@@ -816,40 +798,48 @@ pub async fn choose_account(
         healthy
     };
 
-    // 积分事实只看台账（账户管理页显示的就是它）；读数过期就顺手补拉一次
+    // 积分事实只看缓存池（账户管理页显示的就是它）；读数过期就顺手补拉一次。
+    // 统一走 `credit_pool`：读缓存用 `facts`，只对 `is_stale` 的账号 `refresh_many`，
+    // 排序再从池读回 —— 选号不再自己拼 `ledger::Reading`、也不接触 `store.apply`。
     let ids: Vec<String> = usable.iter().map(|a| a.id.clone()).collect();
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let store = ledger::store(dir);
-    let snaps: Vec<Option<ledger::CreditFact>> =
-        usable.iter().map(|a| store.fact_of(&a.id)).collect();
-    let mut readings: Vec<ledger::Reading> = Vec::new();
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let stale_targets: Vec<credit_pool::Target> = usable
+        .iter()
+        .zip(credit_pool::facts(dir, &ids))
+        .filter(|(_, f)| credit_pool::is_stale(f.as_ref(), now_ms))
+        .map(|(a, _)| credit_pool::Target {
+            id: a.id.clone(),
+            host: commands::account_host(a),
+            token: a.token.clone(),
+        })
+        .collect();
     // 顺手拉积分时被官方 401 拒绝的 token：等账号落盘之后再标死/上报，
     // 避免与下面「选中账号续签成功 → 重新保存」互相覆盖。
     let mut rejected_tokens: Vec<String> = Vec::new();
-    for (i, acct) in usable.iter().enumerate() {
-        if !snapshot_stale(snaps[i].as_ref().map(|f| f.at.as_str())) {
-            continue;
-        }
-        let host = commands::account_host(acct);
-        let view = fetch_resource_view(&API_CLIENT, &host, &acct.token).await;
-        if view.auth_rejected {
-            rejected_tokens.push(acct.token.clone());
-        }
-        readings.push(ledger::Reading {
-            id: acct.id.clone(),
-            packages: view.packages,
-            credits: view.credits,
-            expiry_ms: view.earliest_expiry_ms,
-        });
-    }
-    if !readings.is_empty() {
-        if let Err(e) = store.apply(&readings, &now, ledger::Mode::Normal) {
+    if !stale_targets.is_empty() {
+        let batch = credit_pool::refresh_many(
+            dir,
+            &API_CLIENT,
+            &stale_targets,
+            ledger::Mode::Normal,
+            false,
+        )
+        .await;
+        if let Some(e) = batch.save_error {
             eprintln!("积分台账落盘失败：{e}");
         }
+        for (out, t) in batch.outcomes.iter().zip(&stale_targets) {
+            if out.auth_rejected {
+                rejected_tokens.push(t.token.clone());
+            }
+        }
     }
-    let infos: Vec<ledger::CreditFact> = usable
-        .iter()
-        .map(|a| store.fact_of(&a.id).unwrap_or_default())
+    // 排序依据一律取自**缓存池**（刚补拉过的账号已是新值）；
+    // 从没读到过的账号用 `CreditFact::default()`（两栏都是 `None`），`pick_index`
+    // 会把它排到最后。顺序必须与 `ids` 严格一一对应，所以不能 `filter_map` 掉。
+    let infos: Vec<ledger::CreditFact> = credit_pool::facts(dir, &ids)
+        .into_iter()
+        .map(|f| f.unwrap_or_default())
         .collect();
 
     let picked = pick_index(&ids, &infos)?;

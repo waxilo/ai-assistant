@@ -175,14 +175,12 @@ function fresher(incoming: CreditFact, current: CreditFact | undefined): boolean
 /**
  * 从后端返回的账号记录里取出积分事实。
  *
- * `a.credits` 是后端台账的投影（`AccountView`）；缺失时退回「最近一次**签到**读到的
- * 余额」—— 那是刚升级上来、台账还没采过一次的窗口。**兜底只在这一处**：
- * 页面读到的一律是这份对象里的值，所以不会再有「这个页面兜底、那个页面不兜底」的偏差。
+ * 只认 `a.credits`（后端积分缓存池的投影，见 `accounts::AccountView::of`）——
+ * 不再回退 `last.balance`：积分只有一个来源，签到顺手读到的读数也会写进池，
+ * 由池统一投影到这里。
  */
 function factOf(a: Account): CreditFact | null {
-  if (a.credits) return a.credits;
-  if (a.last?.balance == null) return null;
-  return { credits: a.last.balance, at: a.last.at, earliest_expiry_ms: null, packages: [] };
+  return a.credits ?? null;
 }
 
 /**

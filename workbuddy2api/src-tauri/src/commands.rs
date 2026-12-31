@@ -3,6 +3,7 @@ use crate::auth_file::{self, LocalAccount};
 use crate::briefing;
 use crate::broker;
 use crate::checkin;
+use crate::credit_pool;
 use crate::ledger;
 use crate::logs;
 use crate::notify;
@@ -49,18 +50,17 @@ pub const CREDITS_EVENT: &str = "credits-updated";
 /// 全部账号的积分事实 —— 事件广播的载荷。
 fn credit_rows(dir: &Path) -> Vec<CreditRow> {
     let accounts = accounts::load_accounts(dir);
-    let store = ledger::store(dir);
-    store.read(|led| {
-        accounts
-            .iter()
-            .filter_map(|a| {
-                ledger::fact(led, &a.id).map(|fact| CreditRow {
-                    id: a.id.clone(),
-                    fact,
-                })
+    let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+    credit_pool::facts(dir, &ids)
+        .into_iter()
+        .zip(accounts)
+        .filter_map(|(fact, a)| {
+            fact.map(|fact| CreditRow {
+                id: a.id.clone(),
+                fact,
             })
-            .collect()
-    })
+        })
+        .collect()
 }
 
 /// 把最新积分事实广播给界面。
@@ -812,49 +812,23 @@ pub fn broker_restore_account(
     Ok(broker::cached_snapshot())
 }
 
-/// 本次真的签到过的账号里，那些带回了余额读数的记录 → `(账号 id, 余额, 读数时刻)`。
+/// 把签到顺手读到的**完整积分视图**写进积分缓存池（唯一来源）。
 ///
-/// 抽成纯函数是为了把「**只认本次签到的账号**」这条规则钉在单测里 —— 它是本函数
-/// 唯一容易写错、且写错了不会报错的地方（见 [`record_checkin_credits`]）。
-fn checkin_credit_readings(
-    accounts: &[Account],
-    checked: &[String],
-) -> Vec<(String, f64, String)> {
-    accounts
-        .iter()
-        .filter(|a| checked.iter().any(|id| id == &a.id))
-        .filter_map(|a| {
-            let rec = a.last.as_ref()?;
-            // `at` 为空说明这条记录没带时刻，写进台账只会让读数无法归到某一小时
-            if rec.at.is_empty() {
-                return None;
-            }
-            let b = rec.balance?;
-            Some((a.id.clone(), b, rec.at.clone()))
-        })
-        .collect()
-}
-
-/// 把签到顺手读到的余额写进**积分台账**（唯一来源）。
-///
-/// 单个签到与批量签到共用这一份 —— 否则「余额」又会多出一条各写各的路径，
-/// 而那正是这次重构要消掉的东西。返回值由调用方用 [`accounts::AccountView::of`]
-/// 组装：这里只管写台账，不管「发给界面长什么样」，两件事不混在一个函数里。
-///
-/// ⚠️ **`checked` 必须传「本次真的签到过」的账号 id**，不能图省事传全部：
-/// `last` 里那条记录的时刻是**签到时刻**，而列表里其它账号的 `last` 可能很旧，
-/// 把它们一起写进台账，等于拿一个旧时刻去覆盖台账里更新、更准的读数
-/// （曾经就是这样：某账号 9 点签到、10 点刷新、11 点给别的账号签到时被一起重写，
-/// 于是「10 点的余额」被盖上 9 点的时刻 —— 而积分简报的余额列只认「读数时刻
-/// 与被固化小时同小时」的读数，那一刻钟的余额就错了）。
-///
-/// 签到这条路径没有逐包明细，所以只更新读数：不产生小时桶、也不碰最早过期时间
-/// （它不知道包的过期时间，顺手清掉只会让接管路由的排序依据丢一次）。
-fn record_checkin_credits(dir: &Path, accounts: &[Account], checked: &[String]) {
-    let readings = checkin_credit_readings(accounts, checked);
-    if !readings.is_empty() {
-        // 落盘失败不影响签到结果：下一次任意拉取都会再写一遍
-        let _ = ledger::store(dir).apply_credits(&readings);
+/// 单个签到与批量签到共用这一份 —— 只对「本次签到真的拿到了 view」的账号调用，
+/// 没有 view（签到失败 / 没读到）就不碰池里的旧读数。`at` 为空（无法归属到某一小时）
+/// 时跳过，避免把读数记到错误的小时里。
+fn record_checkin_view(dir: &Path, id: &str, view: &checkin::ResourceView, at: &str) {
+    if at.is_empty() {
+        return;
+    }
+    if let Err(e) = credit_pool::record_view(dir, id, view, at, ledger::Mode::Normal) {
+        crate::logs::push(
+            dir,
+            crate::logs::CAT_SYSTEM,
+            "系统",
+            false,
+            format!("积分台账落盘失败：{e}"),
+        );
     }
 }
 
@@ -889,7 +863,12 @@ pub async fn checkin_one(app: AppHandle, id: String) -> Result<accounts::Account
             format!("续签失败：{e}"),
         );
     }
-    let rec = checkin::do_checkin(&accounts[idx], &settings.default_base_url).await;
+    let out = checkin::do_checkin(&accounts[idx], &settings.default_base_url).await;
+    let rec = out.rec;
+    // 签到顺手读到的完整积分视图直接写池（积分唯一来源）
+    if let Some(v) = out.view.as_ref() {
+        record_checkin_view(&dir, &accounts[idx].id, v, &rec.at);
+    }
     accounts[idx].last = Some(rec.clone());
     logs::push(
         &dir,
@@ -898,10 +877,7 @@ pub async fn checkin_one(app: AppHandle, id: String) -> Result<accounts::Account
         rec.success,
         format!("签到：{}", rec.message),
     );
-    // 刚读到的余额也写进台账（与批量签到同一条路径、同一份数据来源）。
-    // 只报这一个账号：其余账号的 `last` 是它们各自上一次签到留下的，此刻没有新读数
-    record_checkin_credits(&dir, &accounts, std::slice::from_ref(&id));
-    // 视图必须在台账写完**之后**取：签到顺手读到的余额正是从台账投影出去的
+    // 视图必须在池写完**之后**取：签到顺手读到的余额正是从池投影出去的
     let view = accounts::AccountView::of(accounts[idx].clone(), &dir);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
     Ok(view)
@@ -948,36 +924,24 @@ pub async fn refresh_all(app: AppHandle) -> Result<Vec<accounts::AccountView>, S
     // 于是同一个 `get-user-resource` 接口在「刷新」里不带 UA / x-client-platform、
     // 在「签到」里带——同一个程序对同一个接口发出两套头，比固定身份更显眼
     let client = crate::http::api_client();
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    // 采集与记账分开：先把读数攒齐（网络在锁外），最后一次性并入内存台账。
-    // 这样既不会跨 `await` 持锁，也不会出现「改到一半被别的路径那份旧副本覆盖」。
-    let mut readings = Vec::with_capacity(accounts.len());
-    for i in 0..accounts.len() {
-        // 账号之间留抖动：每账号三四个请求，N 个账号零间隔打出去就是脚本形态。
-        // 首个账号不等（它前面本就没有请求，也让首条结果尽快回到界面）
-        if i > 0 {
-            crate::http::account_gap().await;
-        }
-        // 凭证临期的先续签，避免拿着过期 token 把「没积分」误判成「查不到」。
-        let _ = ensure_fresh_token(&mut accounts[i]).await;
-        let host = account_host(&accounts[i]);
-        // 1) 资源视图：剩余积分 + 最早过期时间 + 逐包明细 —— 一次拉取，全部进台账。
-        //    顺手把**活性结论**落盘（401 标死 / 读到数据清除，见 `checkin::apply_liveness`）：
-        //    broker::adopt 的失效抢救规则靠它把池里的活票救下来。
-        let view = checkin::fetch_resource_view(&client, &host, &accounts[i].token).await;
-        checkin::apply_liveness(&mut accounts[i], &view);
-        readings.push(ledger::Reading {
-            id: accounts[i].id.clone(),
-            packages: view.packages,
-            credits: view.credits,
-            expiry_ms: view.earliest_expiry_ms,
-        });
-        // 2) 签到状态：只读查询今日是否已签（持久化 checked_today）
-        let checked = checkin::query_checked_today(&accounts[i], &settings.default_base_url).await;
-        accounts[i].checked_today = checked;
+    // 采集统一走缓存池：拉取 → 写池 → 从池读回。这里只负责准备调用参数与收尾
+    // （活性清除、401 判死、签到状态查询），不再自己拼 `ledger::Reading`。
+    // 凭证临期的先续签，避免拿着过期 token 把「没积分」误判成「查不到」。
+    for a in accounts.iter_mut() {
+        let _ = ensure_fresh_token(a).await;
     }
+    let targets: Vec<credit_pool::Target> = accounts
+        .iter()
+        .map(|a| credit_pool::Target {
+            id: a.id.clone(),
+            host: account_host(a),
+            token: a.token.clone(),
+        })
+        .collect();
+    // 账号之间留抖动（`gap = true`）：每账号三四个请求，N 个账号零间隔打出去就是脚本形态。
+    let batch = credit_pool::refresh_many(&dir, &client, &targets, ledger::Mode::Normal, true).await;
     // 台账落盘失败不影响刷新结果（它只是统计，丢了下次采样会重新累积）
-    if let Err(e) = ledger::store(&dir).apply(&readings, &now, ledger::Mode::Normal) {
+    if let Some(e) = batch.save_error {
         crate::logs::push(
             &dir,
             crate::logs::CAT_SYSTEM,
@@ -986,8 +950,15 @@ pub async fn refresh_all(app: AppHandle) -> Result<Vec<accounts::AccountView>, S
             format!("积分台账落盘失败：{e}"),
         );
     }
-    // 积分读数从刚写好的台账配上账号一起返回（界面口径与台账同源）；
-    // 落盘只写账号本身 —— 积分是台账的投影，不进 accounts.json
+    for (i, out) in batch.outcomes.iter().enumerate() {
+        // 活性结论：401 标死（+上报云端）/ 读到积分清除，见 `checkin::apply_liveness`
+        checkin::apply_liveness(&mut accounts[i], out.credits, out.auth_rejected);
+        // 2) 签到状态：只读查询今日是否已签（持久化 checked_today）
+        let checked = checkin::query_checked_today(&accounts[i], &settings.default_base_url).await;
+        accounts[i].checked_today = checked;
+    }
+    // 积分读数从刚写好的池配上账号一起返回（界面口径与池同源）；
+    // 落盘只写账号本身 —— 积分是池的投影，不进 accounts.json
     let views = accounts::view_accounts(accounts.clone(), &dir);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
     Ok(views)
@@ -1014,27 +985,20 @@ pub async fn refresh_account_credits(
     // 临期先续签，避免拿着过期 token 把「没积分」误判成「查不到」
     let _ = ensure_fresh_token(&mut accounts[i]).await;
     let client = crate::http::api_client();
-    let host = account_host(&accounts[i]);
-    let view = checkin::fetch_resource_view(&client, &host, &accounts[i].token).await;
-    // 活性结论就地生效（401 标死 / 读到数据清除），随下面的保存一起落盘
-    checkin::apply_liveness(&mut accounts[i], &view);
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let reading = ledger::Reading {
-        id: accounts[i].id.clone(),
-        packages: view.packages,
-        credits: view.credits,
-        expiry_ms: view.earliest_expiry_ms,
-    };
-    // 台账落盘失败不影响返回值（它只是统计，丢了下次采样会重新累积）
-    if let Err(e) = ledger::store(&dir).apply(std::slice::from_ref(&reading), &now, ledger::Mode::Normal) {
-        crate::logs::push(
-            &dir,
-            crate::logs::CAT_SYSTEM,
-            "系统",
-            false,
-            format!("积分台账落盘失败：{e}"),
-        );
-    }
+    // 统一走缓存池：拉取 → 写池 → 从池读回（返回值就是池里的值，界面 `seedCredits` 并进去）
+    let out = credit_pool::refresh_one(
+        &dir,
+        &client,
+        credit_pool::Target {
+            id: accounts[i].id.clone(),
+            host: account_host(&accounts[i]),
+            token: accounts[i].token.clone(),
+        },
+        ledger::Mode::Normal,
+    )
+    .await;
+    // 活性结论：401 标死（+上报云端）/ 读到积分清除，随下面的保存一起落盘
+    checkin::apply_liveness(&mut accounts[i], out.credits, out.auth_rejected);
     let views = accounts::view_accounts(vec![accounts[i].clone()], &dir);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
     Ok(views.into_iter().next().expect("one account in, one view out"))
@@ -1088,7 +1052,12 @@ pub(crate) async fn checkin_all_inner(
                 format!("续签失败：{e}"),
             );
         }
-        let rec = checkin::do_checkin(&accounts[i], &settings.default_base_url).await;
+        let out = checkin::do_checkin(&accounts[i], &settings.default_base_url).await;
+        let rec = out.rec;
+        // 签到顺手读到的完整积分视图直接写池（积分唯一来源）
+        if let Some(v) = out.view.as_ref() {
+            record_checkin_view(&dir, &accounts[i].id, v, &rec.at);
+        }
         accounts[i].last = Some(rec.clone());
         logs::push(
             &dir,
@@ -1098,12 +1067,7 @@ pub(crate) async fn checkin_all_inner(
             format!("签到：{}", rec.message),
         );
     }
-    // 签到顺手把刚读到的余额写进台账 —— 那是「积分事实」的唯一来源，
-    // 账户管理与积分简报都读它，所以这里不用、也不许另存一份。
-    // 本次每个账号都真的签到过（`visit_order` 是 `0..n` 的一个排列），所以整批都算新读数。
-    let checked: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
-    record_checkin_credits(&dir, &accounts, &checked);
-    // 视图在台账写完**之后**取，才能带上刚读到的余额；落盘仍只写账号本身
+    // 视图在池写完**之后**取，才能带上刚读到的余额；落盘仍只写账号本身
     let views = accounts::view_accounts(accounts.clone(), &dir);
     accounts::save_accounts(&dir, &accounts).map_err(|e| e.to_string())?;
     Ok(views)
@@ -1525,72 +1489,48 @@ pub fn clear_logs(app: AppHandle) -> Result<(), String> {
 // **采样一次**（写台账）与**固化已经走完的小时**。界面上没有任何「手动生成一条」
 // 的入口 —— 条目只由后台每小时跑一次（`scheduler::maybe_seal_briefing`）产生。
 
-/// 采集阶段：逐账号打一次 `get-user-resource`，把读数攒起来 —— **不碰台账**。
+/// 采集一次（实时拉取 → 写池）：简报每小时采样与「开启简报」的基线采样共用。
 ///
-/// 采一次要几秒到几十秒（账号之间还要留抖动），而台账锁只能在内存操作期间持有，
-/// 所以「打接口」与「记账」必须分开：这里只负责把读数拿回来，入不入账、按什么口径
-/// 入账由调用方交给 [`ledger::Store::apply`] 决定。
-///
-/// 返回第二项是**采样时刻**：增量按它归属到「采样时刻所属的那个小时」，
-/// 所以必须在这里定下来（而不是入账那一刻），否则跨整点时归属会漂。
-pub(crate) async fn fetch_samples(accounts: &[Account]) -> (String, Vec<ledger::Reading>) {
+/// 统一走缓存池 [`credit_pool::refresh_many`]：账号之间留抖动（`gap = true`），
+/// 拉取结果一次性写进池并落盘；401 的票照旧异步上报云端判死。
+/// `mode` 决定记账口径（[`ledger::Mode::Normal`] / [`ledger::Mode::Baseline`]）。
+pub(crate) async fn sample_credits(
+    dir: &Path,
+    accounts: &[Account],
+    mode: ledger::Mode,
+) -> credit_pool::RefreshBatch {
     let client = crate::http::api_client();
-    let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let mut readings = Vec::with_capacity(accounts.len());
-    for (i, a) in accounts.iter().enumerate() {
-        // 账号之间留抖动：这是后台按小时跑的批量请求，零间隔连发就是脚本形态
-        if i > 0 {
-            crate::http::account_gap().await;
-        }
-        let host = account_host(a);
-        let view = checkin::fetch_resource_view(&client, &host, &a.token).await;
-        if view.auth_rejected {
-            // 采样只是只读顺手拉积分；401 同样说明这张票已吊销 → 上报云端判死
-            crate::broker::report_invalid_token_bg(&a.token);
-        }
-        readings.push(ledger::Reading {
+    let targets: Vec<credit_pool::Target> = accounts
+        .iter()
+        .map(|a| credit_pool::Target {
             id: a.id.clone(),
-            packages: view.packages,
-            credits: view.credits,
-            expiry_ms: view.earliest_expiry_ms,
-        });
-    }
-    (at, readings)
-}
-
-/// 记账阶段：把采集到的读数并入**唯一的内存台账**。
-///
-/// 广播不在这里做 —— 台账的写入口自己会通知界面（见 [`ledger::on_change`]）：
-/// 这样「签到 / 刷新 / 采样 / 接管补拉」各条路径都不必记得收尾，也就不会漏。
-///
-/// 简报采样与「开启简报」两条路径共用这个收尾；按小时的定时采样走的是
-/// [`crate::scheduler`] 里同一套动作（它还要接着固化时条目）。
-///
-/// `baseline = true` 时改走「只对齐基线」（[`ledger::Mode::Baseline`]）：
-/// 用于「开启简报」—— 那时要的是「从现在开始算」，断档期攒下的量既不归任何小时，
-/// 也不该算进开启后的第一个小时。
-pub(crate) fn apply_samples(
-    app: &AppHandle,
-    readings: &[ledger::Reading],
-    at: &str,
-    baseline: bool,
-) {
-    let dir = data_dir(app);
-    let mode = if baseline {
-        ledger::Mode::Baseline
-    } else {
-        ledger::Mode::Normal
-    };
-    // 落盘失败不回滚：内存里的值是对的，下一次任意写入都会再落一遍
-    if let Err(e) = ledger::store(&dir).apply(readings, at, mode) {
+            host: account_host(a),
+            token: a.token.clone(),
+        })
+        .collect();
+    // 账号之间留抖动：这是后台按小时跑的批量请求，零间隔连发就是脚本形态
+    let batch = credit_pool::refresh_many(dir, &client, &targets, mode, true).await;
+    if let Some(e) = &batch.save_error {
         crate::logs::push(
-            &dir,
+            dir,
             crate::logs::CAT_SYSTEM,
             "系统",
             false,
             format!("积分台账落盘失败：{e}"),
         );
     }
+    let rejected: Vec<String> = batch
+        .outcomes
+        .iter()
+        .zip(accounts)
+        .filter(|(o, a)| o.auth_rejected && a.invalidated_at.is_none())
+        .map(|(_, a)| a.token.clone())
+        .collect();
+    for tok in &rejected {
+        // 采样只是只读顺手拉积分；401 同样说明这张票已吊销 → 上报云端判死
+        crate::broker::report_invalid_token_bg(tok);
+    }
+    batch
 }
 
 /// 把「已经走完、还没固化」的小时从台账固化成时条目（幂等），返回本次新固化的条目。
@@ -1682,7 +1622,7 @@ pub fn credit_briefing_clear(app: AppHandle) -> Result<(), String> {
 /// 顺序不能反：先采样再清的话，刚采出来的那一段增量会被清掉，而基线已经推到「采完」
 /// 的位置 —— 那一段消耗就永久消失了。
 ///
-/// 采样走 [`ledger::Mode::Baseline`] 而不是正常记账，理由见 [`fetch_samples`]。
+/// 采样走 [`ledger::Mode::Baseline`] 而不是正常记账，理由见 [`sample_credits`]。
 ///
 /// 为什么要立刻落一条起点条目：拨完开关页面上什么都没有的话，用户既看不出「生效了没有」，
 /// 也少了一个可以对照的起点（下一条要等到下一个整点过后的固化）。这条条目带 `baseline`
@@ -1696,9 +1636,8 @@ pub async fn credit_briefing_enable(app: AppHandle) -> Result<(), String> {
     if accounts.is_empty() {
         return Ok(());
     }
-    // 采集在锁外完成，入账一次性做完（Baseline 口径），并顺带把新读数广播给界面
-    let (at, readings) = fetch_samples(&accounts).await;
-    apply_samples(&app, &readings, &at, true);
+    // 采集在锁外完成，一次性写池（Baseline 口径），并顺带把新读数广播给界面
+    let _ = sample_credits(&dir, &accounts, ledger::Mode::Baseline).await;
 
     // 起点条目用刚采到的余额读数（rebaseline 把它们写进了台账，且读数时刻就是此刻 ⇒ 同小时）
     let now = chrono::Local::now();
@@ -1897,77 +1836,5 @@ mod tests {
         let mut s = Settings::default();
         s.schedule_window_minutes = 0;
         assert_eq!(normalize_settings(s).unwrap().schedule_window_minutes, 0);
-    }
-
-    // ── 签到读数 → 台账：只认本次签到的账号 ────────────────────────
-
-    fn acct_with_last(id: &str, at: &str, balance: Option<f64>) -> Account {
-        Account {
-            id: id.into(),
-            name: id.into(),
-            phone: None,
-            token: "t".into(),
-            refresh_token: None,
-            shared_token: false,
-            expires_at: None,
-            rt_expires_at: None,
-            base_url: None,
-            created_at: String::new(),
-            last: Some(accounts::CheckinRecord {
-                success: true,
-                already: false,
-                inactive: false,
-                message: String::new(),
-                credit: None,
-                balance,
-                streak: None,
-                host: None,
-                at: at.into(),
-                code: None,
-            }),
-            checked_today: None,
-            invalidated_at: None,
-            renew_blocked_until: None,
-        }
-    }
-
-    /// 只有「本次真的签到过」的账号，才允许把自己的 `last` 写进台账。
-    ///
-    /// 这是本文件里最容易悄悄写错、且写错了不报错的一条规则：`last.at` 是**签到时刻**，
-    /// 而没签到过的账号的 `last` 可能是几天前的 —— 跟着一起写进台账就会拿旧时刻覆盖
-    /// 更新的读数，而积分简报的余额列只认「读数时刻与被固化小时同小时」的读数，
-    /// 结果是那一刻钟的余额出错。
-    #[test]
-    fn checkin_credit_readings_only_covers_the_accounts_that_just_signed_in() {
-        let accounts = vec![
-            acct_with_last("a1", "2026-09-16 11:00:00", Some(450.0)),
-            // 它 9 点签到过，但这一次没签 —— 那个旧时刻绝不能跟着进台账
-            acct_with_last("a2", "2026-09-16 09:00:00", Some(470.0)),
-        ];
-
-        assert_eq!(
-            checkin_credit_readings(&accounts, &["a1".to_string()]),
-            vec![("a1".to_string(), 450.0, "2026-09-16 11:00:00".to_string())]
-        );
-
-        // 批量签到：整批都是刚读到的（`visit_order` 保证每个账号都被访问一次）
-        let all: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
-        assert_eq!(checkin_credit_readings(&accounts, &all).len(), 2);
-
-        // 一个都没签到 → 一条都不写（不能退化成「全都写」）
-        assert!(checkin_credit_readings(&accounts, &[]).is_empty());
-    }
-
-    /// 没带时刻、或没读到余额的记录都不进台账。
-    #[test]
-    fn checkin_credit_readings_skip_records_without_time_or_balance() {
-        let accounts = vec![
-            // `at` 为空：写进去只会让这个读数归不到任何一小时
-            acct_with_last("a1", "", Some(100.0)),
-            // 没读到余额：读不到 ≠ 余额变成 0
-            acct_with_last("a2", "2026-09-16 11:00:00", None),
-        ];
-        let all: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
-        assert!(checkin_credit_readings(&accounts, &all).is_empty());
     }
 }

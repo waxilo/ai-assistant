@@ -479,7 +479,7 @@ fn briefing_push_due(at_startup: bool, hour: u8) -> bool {
 ///
 /// 两件事，各自独立判定：
 ///
-/// 1. **采样**（[`commands::fetch_samples`] + [`commands::apply_samples`]）：安排在每小时的**最后几分钟**
+/// 1. **采样**（[`commands::sample_credits`]）：安排在每小时的**最后几分钟**
 ///    （`SAMPLE_AT_MINUTE` 之后，判定见 [`sample_plan`]）。这不是随手定的时刻 ——
 ///    台账的规则是「增量归入采样时刻所属的那个小时」，所以想让整个小时的量都落进这一小时，
 ///    采样就必须赶在整点之前完成。`at_startup` 为真时（应用刚起来）在窗口外也采一次：
@@ -537,12 +537,15 @@ fn maybe_seal_briefing(app: &AppHandle, dir: &Path, settings: &Settings, at_star
         save_state(dir, &state);
     }
     if plan.sample {
-        // 采集（打接口）在锁外完成，入账一次性写进**唯一那本内存台账**并广播给界面 ——
-        // 见 `commands::fetch_samples` / `commands::apply_samples`。
+        // 采集（打接口）在锁外完成，结果一次性写进**唯一那本积分缓存池**并广播给界面 ——
+        // 见 `commands::sample_credits`。
         // 这里用正常记账（不是 baseline）：断档期攒下的量虽然归不到具体的小时，
         // 但它**是真的消耗**，丢掉会让总账少算。归到「恢复后的那个小时」是最不坏的归属。
-        let (at, readings) = tauri::async_runtime::block_on(commands::fetch_samples(&accounts));
-        commands::apply_samples(app, &readings, &at, false);
+        let _ = tauri::async_runtime::block_on(commands::sample_credits(
+            &data_dir,
+            &accounts,
+            crate::ledger::Mode::Normal,
+        ));
     }
 
     let sealed = commands::seal_hours(&data_dir, &accounts, &today, hour, &now_s);
