@@ -27,6 +27,8 @@ export interface Account {
   expires_at: number | null;
   /** refresh token 过期时间（毫秒）；null 表示未知。它才是「还能不能换出新 token」的判据 */
   rt_expires_at: number | null;
+  /** 凭证被官方判死（上游返回 401 后标记）的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   base_url: string | null;
   created_at: string;
   last: CheckinRecord | null;
@@ -207,6 +209,8 @@ export interface CloudAccount {
   expires_at: number | null;
   rt_expires_at: number | null;
   updated_at: number | null;
+  /** 凭证被官方判死的时刻（毫秒）；非空 = 失效 */
+  invalidated_at?: number | null;
   /** 只在「已删除」里出现 */
   deleted_at: number | null;
 }

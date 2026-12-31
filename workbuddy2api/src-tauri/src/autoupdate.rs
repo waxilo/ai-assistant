@@ -10,18 +10,22 @@
 //! 区别只在**谁触发**：手动那个由按钮触发并实时画进度条，这个由时钟触发、
 //! 只发一条事件让侧边栏挂个「正在自动更新」。
 //!
-//! ## 触发语义：不早于设定时刻，每天最多一次
+//! ## 触发语义：后台立即静默更新，前台等到设定时刻
 //!
-//! 不是「恰好等于 HH:MM」—— 轮询有粒度（30s 一跳），后者必然漏。而「不早于」+
-//! 当天记账带来一个必要的补做能力：默认的凌晨 5 点对**夜里关机的机器**是永远
-//! 不会命中的时刻，于是当天首次轮询就补上（见 [`due`]）。
+//! - **应用在后台**（主窗口隐藏到托盘或最小化）：运行满 `MIN_UPTIME` 后直接检查并静默更新，
+//!   **不等 `auto_update_time`**。配合「完全静默安装（NSIS `/S`）+ 重启后保持后台标记」，
+//!   用户全程看不到窗口弹出，安装完也收在后台。
+//! - **窗口在前台开着**（可见且未最小化）：仍等到预设时刻 `HH:MM`（不早于该时刻即补做）
+//!   再自动更新，避免用户正用着界面时被突然重启。
+//! - **不按天封顶，统一 1 小时冷却**：任何一次尝试（装完新版 / 已是最新 / 失败）都在尝试前落盘
+//!   `last_auto_update_attempt_ms`，之后 1 小时内不再触发。后台每小时自动巡检一次，
+//!   发新版后最多 1 小时内被发现；也杜绝 30 秒一跳的请求或下载风暴。
 //!
 //! ## 两道保险
 //!
 //! - **应用运行满 [`MIN_UPTIME`] 才动**：否则「下午三点开机 → 发现今天还没更新 →
 //!   开机 30 秒后应用自己重启」会把用户吓一跳。等 5 分钟，至少界面先站住。
-//! - **尝试过就记账，失败不当天重试**：下载失败若不留痕，下一跳（30 秒后）会重下
-//!   一遍安装包 —— 网断的时候这就成了重试风暴。失败写日志、等明天。
+//! - **尝试过就先记账**：先落盘再跑（Windows 安装器会 `exit(0)`），重启不会立刻重下一遍。
 
 use crate::accel::{self, AccelEvent};
 use crate::accounts::{self, Settings};
@@ -67,26 +71,18 @@ pub enum Outcome {
     /// 直接 `exit(0)`，由安装器的 `/R` 负责重启。留着是为了 macOS / Linux 与非
     /// Windows 平台的日志。
     Installed { to: String },
-    /// 失败（网络 / 验签 / 安装）。今天不再重试。
+    /// 失败（网络 / 验签 / 安装）。进入 1 小时冷却，不记当天完成。
     Failed(String),
 }
 
-/// 今天是否该跑静默更新。
-///
-/// 三条都要满足：时刻合法、今天还没跑过、已经过了设定时刻。
-/// 抽成纯函数是因为时间判断的边界（跨天、未来时刻、时刻写坏了）最容易出错，
-/// 而这套判定一年只被真正验证 365 次 —— 只能靠单测兜。
-pub(crate) fn due(now: chrono::NaiveDateTime, time: &str, last_date: Option<&str>) -> bool {
+/// 当前时刻是否已过设定时刻（纯时刻比较，是否允许重复由 [`should_attempt`] 的冷却判断决定）。
+pub(crate) fn due(now: chrono::NaiveDateTime, time: &str) -> bool {
     let Some(t) = accounts::normalize_time(time) else {
         return false; // 时刻写坏了宁可不跑，也别猜一个点出来
     };
     let Ok(t) = chrono::NaiveTime::parse_from_str(&t, "%H:%M") else {
         return false;
     };
-    let today = now.date().format("%Y-%m-%d").to_string();
-    if last_date == Some(today.as_str()) {
-        return false; // 今天已经尝试过（成功或失败）
-    }
     now.time() >= t
 }
 
@@ -115,7 +111,7 @@ pub fn run(app: &AppHandle, dir: &Path) -> Outcome {
                 logs::CAT_SYSTEM,
                 "系统",
                 false,
-                format!("静默更新失败（明天再试）：{e}"),
+                format!("静默更新失败（冷却 1 小时后或预设时刻再试）：{e}"),
             );
             Outcome::Failed(e)
         }
@@ -182,6 +178,8 @@ async fn install_if_available(app: &AppHandle, dir: &Path) -> Result<Option<Stri
 
     let before_install = || {
         // ⚠️ 这是 Windows 上**最后一次**能写盘的机会（install → exit(0)）。
+        // 记下更新前主窗口是否在后台：重启后若原在托盘后台则不再弹窗打扰。
+        crate::tray::note_restart_window_state(app);
         logs::push(
             dir,
             logs::CAT_SYSTEM,
@@ -216,32 +214,67 @@ fn emit(app: &AppHandle, e: Evt) {
     let _ = app.emit(EVENT, e);
 }
 
-/// 供调度线程调用：把「该不该跑」的判定与当天记账收在一处，
-/// 免得三处调用点各自写一遍 `last_auto_update_date`（漏一处就是重复下载）。
+/// 尝试冷却窗口：1 小时。无论上一次是装完、已是最新还是失败，统一间隔 1 小时再查，
+/// 既杜绝 30 秒一跳的请求/下载风暴，也让后台能按小时巡检到新发布的版本。
+pub(crate) const ATTEMPT_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+
+/// 本轮是否该执行静默更新（纯函数，覆盖后台/前台/冷却所有边界）。
 ///
-/// 返回 `true` 表示本次真的执行了。
+/// - 距上次任意尝试不足 [`ATTEMPT_COOLDOWN_MS`] → 冷却中不跑；
+/// - `in_background == true`（窗口隐藏或最小化）→ 冷却一过**直接跑，不等 `time`**；
+/// - `in_background == false`（窗口在前台开着）→ 仍等 `due`（不早于 `time`）。
+pub(crate) fn should_attempt(
+    now: chrono::NaiveDateTime,
+    now_ms: i64,
+    time: &str,
+    last_attempt_ms: Option<i64>,
+    in_background: bool,
+) -> bool {
+    if let Some(last) = last_attempt_ms {
+        let age = now_ms - last;
+        if age >= -60_000 && age < ATTEMPT_COOLDOWN_MS {
+            return false;
+        }
+    }
+    if in_background {
+        return true;
+    }
+    due(now, time)
+}
+
+/// 供调度线程每跳调用：判定该不该跑，尝试前先落盘记账再执行。
+///
+/// 落盘在**调用 `run` 之前**完成（写 `last_auto_update_attempt_ms`），
+/// 因为 Windows 上安装器接管进程会 `exit(0)`，`run` 可能永不返回；
+/// 非 Windows 上后续状态也只依赖 `last_auto_update_attempt_ms`，无需返回后再写。
 pub fn maybe_run(
     app: &AppHandle,
     dir: &Path,
     settings: &Settings,
-    last_date: &mut Option<String>,
+    state: &mut crate::scheduler::ScheduleState,
     started: Instant,
-) -> bool {
-    if !settings.auto_update_enabled {
-        return false;
+) {
+    if !settings.auto_update_enabled || started.elapsed() < MIN_UPTIME {
+        return;
     }
-    if started.elapsed() < MIN_UPTIME {
-        return false;
+    let now_dt = chrono::Local::now().naive_local();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let in_background = crate::tray::is_main_in_background(app);
+    if !should_attempt(
+        now_dt,
+        now_ms,
+        &settings.auto_update_time,
+        state.last_auto_update_attempt_ms,
+        in_background,
+    ) {
+        return;
     }
-    let now = chrono::Local::now().naive_local();
-    if !due(now, &settings.auto_update_time, last_date.as_deref()) {
-        return false;
-    }
-    // **先记账再执行**：Windows 上安装会 exit(0)，回头再写就来不及了。
-    // 失败也算跑过（见本文件头「尝试过就记账」）。
-    *last_date = Some(now.date().format("%Y-%m-%d").to_string());
-    run(app, dir);
-    true
+
+    // 先记尝试时间并落盘 → 防 Windows exit(0) 丢记账 / 重启立刻重下
+    state.last_auto_update_attempt_ms = Some(now_ms);
+    crate::scheduler::save_state(dir, state);
+
+    let _ = run(app, dir);
 }
 
 #[cfg(test)]
@@ -253,33 +286,57 @@ mod tests {
     }
 
     #[test]
-    fn fires_after_the_configured_time_once_per_day() {
+    fn fires_after_the_configured_time() {
         // 到点前后各一秒：判定是「不早于」，所以 04:59 不跑、05:00 跑
-        assert!(!due(at("2026-10-24 04:59"), "05:00", None));
-        assert!(due(at("2026-10-24 05:00"), "05:00", None));
-        // 当天已经跑过（成功或失败都算）：再晚也不重复
-        assert!(!due(at("2026-10-24 23:59"), "05:00", Some("2026-10-24")));
-        // 昨天跑过：今天照跑
-        assert!(due(at("2026-10-24 05:00"), "05:00", Some("2026-10-23")));
+        assert!(!due(at("2026-10-24 04:59"), "05:00"));
+        assert!(due(at("2026-10-24 05:00"), "05:00"));
+        assert!(due(at("2026-10-24 23:59"), "05:00"));
     }
 
     #[test]
     fn night_off_scenarios_catch_up_the_same_day() {
-        // 默认凌晨 5 点，而机器整夜关着 —— 补做是这条语义存在的全部理由：
-        // 09:30 开机、09:35 这一跳就该跑（前 5 分钟由 MIN_UPTIME 挡住）。
-        assert!(due(at("2026-10-24 09:35"), "05:00", None));
+        // 默认凌晨 5 点，而机器整夜关着 —— 09:30 开机、09:35 补跑；
         // 但「还没到点」的晚上不会提前跑
-        assert!(!due(at("2026-10-23 23:00"), "05:00", Some("2026-10-23")));
-        assert!(!due(at("2026-10-24 04:59"), "05:00", Some("2026-10-23")));
+        assert!(due(at("2026-10-24 09:35"), "05:00"));
+        assert!(due(at("2026-10-23 23:00"), "05:00"));
+        assert!(!due(at("2026-10-24 04:59"), "05:00"));
     }
 
     #[test]
     fn bad_clock_setting_never_fires() {
         // 时刻写坏（空串 / 越界 / 非数字）时宁可不跑，也别猜一个点。
         for bad in ["", "  ", "25:00", "05:60", "abc", "5:0:0"] {
-            assert!(!due(at("2026-10-24 12:00"), bad, None), "非法时刻 {bad:?} 不该触发");
+            assert!(!due(at("2026-10-24 12:00"), bad), "非法时刻 {bad:?} 不该触发");
         }
         // 宽容形态照常识别：`9:7` 与 `09:07` 等价（normalize_time 负责归一）
-        assert!(due(at("2026-10-24 12:00"), "9:7", None));
+        assert!(due(at("2026-10-24 12:00"), "9:7"));
+    }
+
+    #[test]
+    fn background_checks_every_hour_even_after_success_same_day() {
+        let t0 = 1_800_000_000_000i64;
+        let now = at("2026-10-24 10:15");
+        // 后台：不预设时刻门槛，无历史尝试 → 直接跑
+        assert!(should_attempt(now, t0, "22:00", None, true));
+        // 当天已经查过一次（无更新或已安装）不再按天封顶：冷却满 1 小时后台再查
+        let hour_ago = t0 - ATTEMPT_COOLDOWN_MS;
+        assert!(should_attempt(now, t0, "22:00", Some(hour_ago), true));
+        // 前台：22:00 还没到 → 不跑；过了 22:00 且冷却已满 → 跑
+        assert!(!should_attempt(now, t0, "22:00", None, false));
+        assert!(should_attempt(at("2026-10-24 22:00"), t0, "22:00", None, false));
+        assert!(should_attempt(at("2026-10-24 22:00"), t0, "22:00", Some(hour_ago), false));
+    }
+
+    #[test]
+    fn every_attempt_enters_one_hour_cooldown_regardless_of_outcome() {
+        let t0 = 1_800_000_000_000i64;
+        let now = at("2026-10-24 22:15"); // 已过前台预设时刻 05:00
+        let in_cooldown = t0 - ATTEMPT_COOLDOWN_MS + 1; // 还差 1ms 满一小时
+        assert!(!should_attempt(now, t0, "05:00", Some(in_cooldown), true), "冷却未满后台不跑");
+        assert!(!should_attempt(now, t0, "05:00", Some(in_cooldown), false), "冷却未满前台到点也不跑");
+        // 时钟大幅回拨（尝试时间在未来 >1 分钟）不锁死更新（防异常未来时间戳永久静默）；
+        // 仅小幅偏差（未来 1 分钟内）按「刚尝试过」处理而拦截
+        assert!(should_attempt(now, t0, "05:00", Some(t0 + 120_000), true));
+        assert!(!should_attempt(now, t0, "05:00", Some(t0 + 30_000), true));
     }
 }

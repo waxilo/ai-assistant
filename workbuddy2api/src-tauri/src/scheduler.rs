@@ -79,7 +79,7 @@ pub(crate) struct DayTarget {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct ScheduleState {
+pub(crate) struct ScheduleState {
     /// 最后一次定时执行的日期（`YYYY-MM-DD`）
     #[serde(default)]
     last_run_date: Option<String>,
@@ -101,13 +101,10 @@ struct ScheduleState {
     /// 所以每天最多一条。先落盘再推送：推送失败也不该让同一份简报反复重推。
     #[serde(default)]
     last_briefing_push_date: Option<String>,
-    /// 最后一次执行静默更新的日期（`YYYY-MM-DD`）
-    ///
-    /// 「当天**尝试**过」就记 —— 成功、失败、查到已是最新都算。失败不当天重试是有意的：
-    /// 网络断的时候每一跳（30s）都重下一遍安装包，就成了重试风暴。
-    /// 也必须是落盘状态：否则重启一次就可能在同一天里再更新一遍。
+    /// 最近一次静默更新**尝试**的时刻（毫秒时间戳，不区分成功/无更新/失败）：
+    /// 任意一次尝试后统一冷却 1 小时，后台按此周期循环检查（不再按天封顶）。
     #[serde(default)]
-    last_auto_update_date: Option<String>,
+    pub(crate) last_auto_update_attempt_ms: Option<i64>,
 }
 
 fn state_file(dir: &Path) -> PathBuf {
@@ -121,7 +118,7 @@ fn load_state(dir: &Path) -> ScheduleState {
         .unwrap_or_default()
 }
 
-fn save_state(dir: &Path, st: &ScheduleState) {
+pub(crate) fn save_state(dir: &Path, st: &ScheduleState) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -266,16 +263,8 @@ pub fn spawn(app: AppHandle) {
             // 执行时会把调度线程**阻塞**几十秒（下载 + 安装）—— 凌晨那个点上的
             // 其它定时任务（签到 / 简报）都是分钟级容错，被推迟一会儿没有影响。
             let mut state = load_state(&dir);
-            if autoupdate::maybe_run(
-                &app,
-                &dir,
-                &settings,
-                &mut state.last_auto_update_date,
-                started,
-            ) {
-                // 「今天已跑」必须当场落盘：Windows 上安装会 exit(0)，晚了就写不进去
-                save_state(&dir, &state);
-            }
+            // 记账与落盘由 autoupdate 内部在尝试前完成（Windows 安装会 exit(0)，不能等返回后再存）
+            autoupdate::maybe_run(&app, &dir, &settings, &mut state, started);
 
             if !settings.schedule_enabled {
                 continue;
@@ -793,13 +782,13 @@ mod tests {
                 }),
                 last_sample_hour: Some("2026-09-12 09".into()),
                 last_briefing_push_date: Some("2026-09-13".into()),
-                // 静默更新的「今天已跑」也必须在盘上：丢了就会在重启后同一天再更一遍
-                last_auto_update_date: Some("2026-09-14".into()),
+                // 静默更新的「上次尝试时刻」必须在盘上：丢了就会在重启后立刻再查一遍
+                last_auto_update_attempt_ms: Some(1_700_000_100_000),
             },
         );
         let loaded = load_state(&dir);
         assert_eq!(loaded.last_run_date.as_deref(), Some("2026-09-12"));
-        assert_eq!(loaded.last_auto_update_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(loaded.last_auto_update_attempt_ms, Some(1_700_000_100_000));
         assert_eq!(loaded.last_refresh_scan_ms, Some(1_700_000_000_000));
         // 当天目标必须扛得住重启，否则「随机窗口」会被重启重新摇一次
         assert_eq!(

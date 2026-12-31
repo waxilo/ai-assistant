@@ -18,6 +18,7 @@ import {
   expiryCountdown,
   tokenCountdown,
   needsRelogin,
+  isAccountDead,
   type SignState,
 } from "../common";
 import { packagesOf, creditsOf, expiryOf, totalCredits, soonestExpiry, soonestExpiringTotal, useCredits, seedCredits } from "../credits";
@@ -320,8 +321,9 @@ export function AccountsPage({
               // 快过期汇总：最早到期的**未过期**包还有几天、挂着多少积分（已过期的旧包跳过）
               const soon = soonestExpiry(book, a.id);
               const tok = tokenCountdown(a.expires_at);
+              const dead = isAccountDead(a);
               return (
-                <tr key={a.id}>
+                <tr key={a.id} className={dead ? "row-dead" : undefined}>
                   <td>
                     <AccountCell
                       name={a.name}
@@ -429,7 +431,11 @@ export function AccountsPage({
                     )}
                   </td>
                   <td>
-                    <StatusDot tone={st} label={STATUS_LABEL[st]} />
+                    {dead ? (
+                      <StatusDot tone="fail" label="凭证失效" />
+                    ) : (
+                      <StatusDot tone={st} label={STATUS_LABEL[st]} />
+                    )}
                   </td>
                   <td className="col-actions">
                     <div className="ac-cell-actions">
@@ -615,8 +621,9 @@ function CloudAccountsDialog({
                     const local = localAccounts.find((x) => accountKey(x) === a.key);
                     const bal = local ? creditsOf(book, local.id) : null;
                     const tok = tokenCountdown(a.expires_at);
+                    const dead = isAccountDead(a);
                     return (
-                      <tr key={a.key}>
+                      <tr key={a.key} className={dead ? "row-dead" : undefined}>
                         <td>
                           <AccountCell name={a.name} phone={a.phone} />
                         </td>
@@ -628,7 +635,11 @@ function CloudAccountsDialog({
                           )}
                         </td>
                         <td>
-                          {needsRelogin(a.rt_expires_at) ? (
+                          {a.invalidated_at != null ? (
+                            <span className="sub bad" title="凭证已被官方判死（上游 401）">
+                              凭证失效
+                            </span>
+                          ) : needsRelogin(a.rt_expires_at) ? (
                             <span className="sub bad" title="登录已失效，需重新登录">
                               需重新登录
                             </span>
