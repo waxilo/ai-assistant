@@ -27,11 +27,12 @@
 //! 也不需要按请求归属，因此并发不会算错。这与「抓余额」的区别是本质的——
 //! 计数器只增不减（周期内），消耗与新增各自留痕，不会互相抵消。
 //!
-//! # 这里同时也是「账号还剩多少积分」的事实来源之一
+//! # 这里同时也是「账号还剩多少积分」的唯一缓存池
 //!
-//! 每一次采样（简报每小时）都会把这一轮读到的**剩余积分、读数时刻**写进同一个账号
-//! 条目（见 [`observe`]）。简报条目里的「剩余」余额就来自这里 —— 它与账户管理页
-//! 展示的快照（`credit_snapshot`）取自同一个接口、同一轮响应，只是各自落各自的那一份。
+//! 每一次拉取（账户页刷新 / 签到状态 / 简报每小时采样 / 接管选号补拉）都会把这一轮
+//! 读到的**剩余积分、不限量、最早到期、逐包展示明细与时刻**写进同一个账号条目
+//! （见 [`observe`] 与 [`crate::credit_pool`]）。账户页展示、简报余额、接管选号排序
+//! 全部从这份池里读 —— 不再另存一份 `accounts.json` 快照各自漂移。
 //!
 //! # 台账为什么按「包」存
 //!
@@ -166,6 +167,19 @@ pub struct AcctLedger {
     /// 同一份响应里「还有余量的包里最早的重置/过期时刻」（毫秒）。接管按积分过期优先路由时用它。
     #[serde(default)]
     pub earliest_expiry_ms: Option<i64>,
+    /// 最近一次**有效**读数的「不限量」标记；此时 `credits` 恒为 `None`。
+    #[serde(default)]
+    pub unlimited: bool,
+    /// 最近一次**有效**读数的逐包展示明细（只含还有余量、到期已知的包）。
+    /// 与 `pkgs` 分开：`pkgs` 是只增收账账本，这里是「最近一轮响应的展示投影」，
+    /// 每次有效观测整体覆盖（过期的包随之消失，不会久留在界面上）。
+    #[serde(default)]
+    pub packages: Vec<crate::accounts::CreditPackage>,
+    /// 最近一次**尝试拉取**的时刻（成功 / 失败都推进）。缓存新鲜度（[`crate::credit_pool::is_stale`]）
+    /// 看它 —— 拉取失败（限流 / 掉线）时保留旧读数、但不再让每个请求都重打一次接口；
+    /// 与 `credits_at`（成功读数时刻，简报余额按它对齐小时）分开。
+    #[serde(default)]
+    pub probed_at: String,
 }
 
 impl AcctLedger {
@@ -269,18 +283,28 @@ fn merge_pkgs(led: &mut AcctLedger, views: &[PkgView], at: &str) -> bool {
     touched
 }
 
-/// 记录一次**完整**读数（余额 + 最早过期时间）。有逐包明细的路径走 [`observe`]，
-/// 它内部调用的就是这个 —— 这组字段**只有这一条写入路径**。
+/// 记录一次**完整**读数（余额 + 最早过期时间 + 不限量 + 逐包展示明细）。有逐包明细的
+/// 路径走 [`observe`]，它内部调用的就是这个 —— 这组展示字段**只有这一条写入路径**。
 ///
-/// `credits` 为 `None`（这一轮没读到）时**整段不动**：读不到 ≠ 余额变成 0，
+/// 「有效读数」= `credits` / `unlimited` / `expiry_ms` 任一有值（unlimited 账号的
+/// `credits` 恒为 `None`，不能只看它）。这一轮没读到就**整段不动**：读不到 ≠ 余额变成 0，
 /// 保留上一次读数比抹成一个假的 0 有用得多。
-fn record_view(led: &mut AcctLedger, credits: Option<f64>, expiry_ms: Option<i64>, at: &str) {
-    if credits.is_none() {
+fn record_view(
+    led: &mut AcctLedger,
+    credits: Option<f64>,
+    expiry_ms: Option<i64>,
+    unlimited: bool,
+    packages: &[crate::accounts::CreditPackage],
+    at: &str,
+) {
+    if credits.is_none() && !unlimited && expiry_ms.is_none() {
         return;
     }
     led.credits = credits;
     // 余额为零/未知时这里就是 None：路由该把它当「没存量」，而不是留着上一次的过期时间。
     led.earliest_expiry_ms = expiry_ms;
+    led.unlimited = unlimited;
+    led.packages = packages.to_vec();
     led.credits_at = at.to_string();
 }
 
@@ -301,20 +325,15 @@ pub enum Mode {
 /// 三个分支的顺序是命门：**没读到包 → 首次读到 / 只对齐基线 → 正常记账**。
 /// `last_sample_at` 只在这几个分支里推进，函数末尾**不能有无条件兜底赋值**
 /// （会覆盖「空视图不推进采样时刻」这条守卫）。
-pub fn observe(
-    led: &mut AcctLedger,
-    views: &[PkgView],
-    credits: Option<f64>,
-    expiry_ms: Option<i64>,
-    at: &str,
-    mode: Mode,
-) {
+pub fn observe(led: &mut AcctLedger, r: &Reading, at: &str, mode: Mode) {
+    // 这一轮是一次真实的拉取尝试（无论成败）—— 新鲜度判断靠它
+    led.probed_at = at.to_string();
     // 读数先落地：即便下面因为空视图提前返回，「这一轮确实读到了余额」也是事实
-    record_view(led, credits, expiry_ms, at);
+    record_view(led, r.credits, r.expiry_ms, r.unlimited, &r.snapshot_packages, at);
 
     // 采样前先记下累计值：本次增量 = 合并之后 − 合并之前
     let before = (led.granted(), led.used());
-    let touched = merge_pkgs(led, views, at);
+    let touched = merge_pkgs(led, &r.packages, at);
 
     if !touched {
         // `views` 为空（账号一个包都没有 / 接口失败）时**不能**记增量：
@@ -357,14 +376,26 @@ pub fn observe(
     led.last_seen = at.to_string();
 }
 
+#[cfg(test)]
+fn reading(views: &[PkgView], credits: Option<f64>, expiry_ms: Option<i64>) -> Reading {
+    Reading {
+        id: String::new(),
+        packages: views.to_vec(),
+        credits,
+        expiry_ms,
+        unlimited: false,
+        snapshot_packages: Vec::new(),
+    }
+}
+
 /// 只关心「逐包明细 + 小时增量」时的简写（内部就是 [`observe`]）。
 ///
 /// 生产代码里没有调用点 —— 余额读数是要展示给界面的，任何真实拉取都必须把读到的
-/// 汇总值一起交上来；只有**测试**会只喂包明细，写成 `observe(..., None, None, at, Mode::Normal)`
+/// 汇总值一起交上来；只有**测试**会只喂包明细，写成 `reading(views, None, None)`
 /// 会把「这里没有读数」这个信息藏进一串 `None` 里。
 #[cfg(test)]
 fn merge_account(led: &mut AcctLedger, views: &[PkgView], at: &str) {
-    observe(led, views, None, None, at, Mode::Normal);
+    observe(led, &reading(views, None, None), at, Mode::Normal);
 }
 
 /// 从 `YYYY-MM-DD HH:MM:SS` 里取出（日期, 小时）。格式不对则返回 None（不记账，
@@ -475,6 +506,10 @@ pub struct Reading {
     pub packages: Vec<PkgView>,
     pub credits: Option<f64>,
     pub expiry_ms: Option<i64>,
+    /// 不限量（`credits` 恒为 `None`）
+    pub unlimited: bool,
+    /// 展示用逐包明细（余量 > 0 且到期已知），见 [`crate::checkin::to_credit_packages`]
+    pub snapshot_packages: Vec<crate::accounts::CreditPackage>,
 }
 
 /// 台账的**进程内唯一副本**：所有读写都走它，落盘由它统一负责。
@@ -505,14 +540,7 @@ impl Store {
     pub fn apply(&self, readings: &[Reading], at: &str, mode: Mode) -> std::io::Result<()> {
         self.update(|led| {
             for r in readings {
-                observe(
-                    led.accts.entry(r.id.clone()).or_default(),
-                    &r.packages,
-                    r.credits,
-                    r.expiry_ms,
-                    at,
-                    mode,
-                );
+                observe(led.accts.entry(r.id.clone()).or_default(), r, at, mode);
             }
             // 清掉超期的桶：`observe` 只对「读到了包的账号」剪枝，
             // 接口连续失败的账号永远轮不到它，桶会一直涨。
@@ -520,7 +548,7 @@ impl Store {
         })
     }
 
-    fn open(dir: PathBuf) -> Self {
+    pub(crate) fn open(dir: PathBuf) -> Self {
         let led = load_ledger(&dir);
         Store {
             dir,
@@ -804,9 +832,7 @@ mod tests {
 
         observe(
             &mut led,
-            &[pkg("p", 500.0, 400.0, "d")],
-            Some(2100.0),
-            Some(1789954208000),
+            &reading(&[pkg("p", 500.0, 400.0, "d")], Some(2100.0), Some(1789954208000)),
             "2026-09-15 10:00:00",
             Mode::Baseline,
         );
@@ -843,43 +869,81 @@ mod tests {
     #[test]
     fn a_missing_credit_reading_never_overwrites_the_last_one() {
         let mut led = AcctLedger::default();
-        observe(
-            &mut led,
-            &[],
-            None,
-            None,
-            "2026-09-16 10:00:00",
-            Mode::Normal,
-        );
+        observe(&mut led, &reading(&[], None, None), "2026-09-16 10:00:00", Mode::Normal);
         assert_eq!(led.credits, None, "从没读到过就是未知，不能编一个 0");
         assert_eq!(led.credits_at, "");
+        assert_eq!(led.probed_at, "2026-09-16 10:00:00", "失败尝试也推进拉取时刻");
 
         observe(
             &mut led,
-            &[],
-            Some(3000.0),
-            Some(1789954208000),
+            &reading(&[], Some(3000.0), Some(1789954208000)),
             "2026-09-16 11:00:00",
             Mode::Normal,
         );
         assert_eq!(led.credits, Some(3000.0));
         assert_eq!(led.credits_at, "2026-09-16 11:00:00");
 
-        observe(
-            &mut led,
-            &[],
-            None,
-            None,
-            "2026-09-16 12:00:00",
-            Mode::Normal,
-        );
+        observe(&mut led, &reading(&[], None, None), "2026-09-16 12:00:00", Mode::Normal);
         assert_eq!(led.credits, Some(3000.0));
         assert_eq!(led.credits_at, "2026-09-16 11:00:00");
+        assert_eq!(led.probed_at, "2026-09-16 12:00:00", "失败尝试不抹旧读数，但推进尝试时刻");
         assert_eq!(
             led.earliest_expiry_ms,
             Some(1789954208000),
             "这一轮没读到余额 ⇒ 整组读数原样保留，接管路由还要靠它排序"
         );
+    }
+
+    /// 一条完整读数（含不限量 + 展示包明细）写进台账；空读不覆盖这几项。
+    #[test]
+    fn observe_records_snapshot_fields_and_keeps_them_on_an_empty_round() {
+        let mut led = AcctLedger::default();
+        let pkg_view = PkgView {
+            key: "p".into(),
+            name: "包".into(),
+            size: 100.0,
+            used: 40.0,
+            cycle_start: String::new(),
+            expiry_ms: Some(1_789_954_208_000),
+        };
+        let card = crate::accounts::CreditPackage {
+            name: "包".into(),
+            remaining: 60,
+            expiry_ms: 1_789_954_208_000,
+        };
+        let r = Reading {
+            id: String::new(),
+            packages: vec![pkg_view],
+            credits: Some(60.0),
+            expiry_ms: Some(1_789_954_208_000),
+            unlimited: false,
+            snapshot_packages: vec![card.clone()],
+        };
+        observe(&mut led, &r, "2026-09-16 10:00:00", Mode::Normal);
+        assert_eq!(led.packages, vec![card.clone()]);
+        assert!(!led.unlimited);
+
+        observe(&mut led, &reading(&[], None, None), "2026-09-16 11:00:00", Mode::Normal);
+        assert_eq!(led.packages, vec![card], "空读不覆盖展示明细");
+        assert_eq!(led.credits, Some(60.0));
+    }
+
+    /// 不限量账号：`credits` 恒为 `None`，但仍是**有效读数**，必须落时刻与标记。
+    #[test]
+    fn unlimited_reading_counts_as_a_valid_reading() {
+        let mut led = AcctLedger::default();
+        let r = Reading {
+            id: String::new(),
+            packages: Vec::new(),
+            credits: None,
+            expiry_ms: None,
+            unlimited: true,
+            snapshot_packages: Vec::new(),
+        };
+        observe(&mut led, &r, "2026-09-16 10:00:00", Mode::Normal);
+        assert!(led.unlimited);
+        assert_eq!(led.credits, None);
+        assert_eq!(led.credits_at, "2026-09-16 10:00:00");
     }
 
     /// 一次带明细的观测要同时做三件事：并包、记桶、记读数。
@@ -888,9 +952,7 @@ mod tests {
         let mut led = AcctLedger::default();
         observe(
             &mut led,
-            &[pkg("p", 500.0, 0.0, "d")],
-            Some(500.0),
-            None,
+            &reading(&[pkg("p", 500.0, 0.0, "d")], Some(500.0), None),
             "2026-09-16 09:00:00",
             Mode::Normal,
         );
@@ -898,9 +960,7 @@ mod tests {
 
         observe(
             &mut led,
-            &[pkg("p", 500.0, 30.0, "d")],
-            Some(470.0),
-            Some(1789954208000),
+            &reading(&[pkg("p", 500.0, 30.0, "d")], Some(470.0), Some(1789954208000)),
             "2026-09-16 10:00:00",
             Mode::Normal,
         );
@@ -925,12 +985,16 @@ mod tests {
                         packages: vec![pkg("p", 100.0, 0.0, "d")],
                         credits: Some(100.0),
                         expiry_ms: None,
+                        unlimited: false,
+                        snapshot_packages: Vec::new(),
                     },
                     Reading {
                         id: "a2".into(),
                         packages: vec![pkg("p", 50.0, 10.0, "d")],
                         credits: Some(40.0),
                         expiry_ms: None,
+                        unlimited: false,
+                        snapshot_packages: Vec::new(),
                     },
                 ],
                 "2026-09-16 10:00:00",
@@ -954,9 +1018,7 @@ mod tests {
         let mut led = Ledger::default();
         observe(
             led.accts.entry("a1".into()).or_default(),
-            &[pkg("p", 5.0, 1.0, "d")],
-            Some(4.0),
-            None,
+            &reading(&[pkg("p", 5.0, 1.0, "d")], Some(4.0), None),
             "2026-09-15 10:00:00",
             Mode::Normal,
         );

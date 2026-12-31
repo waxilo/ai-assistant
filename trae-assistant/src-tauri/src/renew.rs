@@ -161,6 +161,24 @@ pub fn token_expiry_ms(token: &str) -> Option<i64> {
         .map(norm_ms)
 }
 
+/// 轮换 RT 后它的到期时间怎么记。
+///
+/// Trae 的 refresh token 是**不透明串**（读不出 JWT `exp`），到期时间只来自上游字段：
+/// - RT 变了（换了一条新链）：只信本次上游给的到期时间；上游没给就记 `None` ——
+///   旧字段属于旧链，拿它判新链过期会让刚换到手的活链被误判死。
+/// - RT 没变：上游给了就更新，没给保留旧值。
+pub fn rt_expires_after_rotation(
+    rt_changed: bool,
+    upstream_exp_ms: Option<i64>,
+    old_exp: Option<i64>,
+) -> Option<i64> {
+    if rt_changed {
+        upstream_exp_ms
+    } else {
+        upstream_exp_ms.or(old_exp)
+    }
+}
+
 /// token 到期时间（毫秒）：先读 JWT 载荷里的 `exp`（秒），再退回账号上的 `expires_at`。
 pub fn expiry_ms(account: &Account) -> Option<i64> {
     token_expiry_ms(&account.token).or_else(|| account.expires_at.map(norm_ms))
@@ -456,12 +474,20 @@ pub fn adopt_local_session(dir: &Path, account: &mut Account) -> Option<RenewOut
     if let Some(m) = local.machine_id.clone().filter(|s| !s.trim().is_empty()) {
         account.machine_id = Some(m);
     }
+    let rt_changed = local
+        .refresh_token
+        .as_deref()
+        .is_some_and(|rt| account.refresh_token.as_deref() != Some(rt));
     account.token = local.token.clone();
     if let Some(rt) = local.refresh_token.clone() {
         account.refresh_token = Some(rt);
     }
     account.expires_at = local.expires_at;
-    account.refresh_expires_at = local.refresh_expires_at;
+    account.refresh_expires_at = rt_expires_after_rotation(
+        rt_changed,
+        local.refresh_expires_at,
+        account.refresh_expires_at,
+    );
     // 新票在手：活性/冷却标记一并清掉（可能正是靠「桌面端换的新票」才能救活一条死链）
     account.invalidated_at = None;
     account.renew_blocked_until = None;
@@ -757,16 +783,28 @@ async fn exchange_once(
         .ok_or_else(|| RenewError::other(format!("响应缺少 Token：{}", excerpt(&text))))?;
 
     account.token = new_token;
-    if let Some(rt) = dig(result, &["RefreshToken", "refreshToken", "refresh_token"]) {
-        account.refresh_token = Some(rt);
-    }
+    let rt_changed = match dig(result, &["RefreshToken", "refreshToken", "refresh_token"]) {
+        Some(rt) => {
+            let changed = account.refresh_token.as_deref() != Some(rt.as_str());
+            account.refresh_token = Some(rt);
+            changed
+        }
+        None => false,
+    };
     if let Some(exp) = dig_num(result, &["TokenExpireAt", "tokenExpireAt", "expiresAt", "expires_at"])
     {
         account.expires_at = Some(if exp < 1_000_000_000_000 { exp * 1000 } else { exp });
     }
-    if let Some(exp) = dig_num(result, &["RefreshTokenExpireAt", "refreshTokenExpireAt"]) {
-        account.refresh_expires_at = Some(if exp < 1_000_000_000_000 { exp * 1000 } else { exp });
-    }
+    let upstream_rt_exp =
+        dig_num(result, &["RefreshTokenExpireAt", "refreshTokenExpireAt"]).map(|exp| {
+            if exp < 1_000_000_000_000 {
+                exp * 1000
+            } else {
+                exp
+            }
+        });
+    account.refresh_expires_at =
+        rt_expires_after_rotation(rt_changed, upstream_rt_exp, account.refresh_expires_at);
     Ok(())
 }
 
@@ -1121,7 +1159,6 @@ mod tests {
             device_id: Some("dev".into()),
             machine_id: None,
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }
@@ -1139,6 +1176,17 @@ mod tests {
         assert_eq!(expiry_ms(&secs), Some(1_790_601_750_000));
         let ms = acc("opaque", Some(1_790_601_750_000));
         assert_eq!(expiry_ms(&ms), Some(1_790_601_750_000));
+    }
+
+    #[test]
+    fn rt_expiry_after_rotation_never_keeps_stale_field_for_new_rt() {
+        // 换到新 RT：只信上游给的新到期时间；上游没给就清空（旧字段属于旧链，不能拿来判死新链）
+        assert_eq!(rt_expires_after_rotation(true, Some(2_000), Some(1_000)), Some(2_000));
+        assert_eq!(rt_expires_after_rotation(true, None, Some(1_000)), None);
+        // RT 没变：上游给了就更新，没给保留旧值
+        assert_eq!(rt_expires_after_rotation(false, Some(2_000), Some(1_000)), Some(2_000));
+        assert_eq!(rt_expires_after_rotation(false, None, Some(1_000)), Some(1_000));
+        assert_eq!(rt_expires_after_rotation(false, None, None), None);
     }
 
     #[test]

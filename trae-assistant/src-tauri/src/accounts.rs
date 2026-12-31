@@ -32,10 +32,6 @@ pub struct Account {
     pub machine_id: Option<String>,
     #[serde(default)]
     pub created_at: String,
-    /// 积分快照（供「智能接管」选号：先扣谁的额度）。
-    /// `#[serde(default)]` 让旧 `accounts.json`（没有该字段）能正常反序列化。
-    #[serde(default)]
-    pub credit_snapshot: Option<CreditSnapshot>,
     /// **活性判定**：官方接口对这张 token 返回 401 的时刻（毫秒，见 `checkin::post_ent_usage`）。
     ///
     /// 这是唯一可信的「票已被吊销」证据 —— exp 只是票的自我声明，服务端可以提前吊销一张
@@ -52,10 +48,12 @@ pub struct Account {
     pub renew_blocked_until: Option<i64>,
 }
 
-/// 账号**已有积分**快照。
+/// 账号**已有积分**快照（只读投影，不落账号文件）。
 /// 数据源是 `POST /trae/api/v2/pay/ide_user_ent_usage`（IDE 版 entitlement 用量），
 /// 由 `checkin::parse_ent_usage` 按官方 `hHe()` 汇总出「剩余可用积分」与「最快到期时间」。
 /// ⚠️ 这不是 `checkin_credits/status` 里的 `credits`——那个是**签到奖励**，两回事。
+///
+/// 唯一来源是积分缓存池（[`crate::credit_pool`]）；账号文件只存凭证，不存积分快照。
 ///
 /// 「智能接管」按「**到期最早优先 → 无到期数据靠后 → 同日则待过期积分少者优先**」
 /// 挑账号（见 `proxy::pick_index`）：先消耗快到期的额度，避免浪费。
@@ -86,23 +84,6 @@ pub struct CreditPackage {
     pub remaining: i64,
     #[serde(default)]
     pub expiry_ms: i64,
-}
-
-impl CreditSnapshot {
-    pub fn now(
-        credits: Option<i64>,
-        unlimited: bool,
-        earliest_expiry_ms: Option<i64>,
-        packages: Vec<CreditPackage>,
-    ) -> CreditSnapshot {
-        CreditSnapshot {
-            credits,
-            unlimited,
-            earliest_expiry_ms,
-            fetched_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            packages,
-        }
-    }
 }
 
 /// 规范化一条账号记录（**幂等**）：补齐 `id` / `user_id` / `created_at`。
@@ -161,7 +142,6 @@ impl From<TraeLocalAccount> for Account {
             device_id: a.device_id,
             machine_id: a.machine_id,
             created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }
@@ -458,6 +438,11 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> Result<(), String> {
 pub struct AccountView {
     #[serde(flatten)]
     pub account: Account,
+    /// 当前积分快照 —— 来自积分缓存池（[`crate::credit_pool::snapshot`]）。
+    ///
+    /// 账号本体不落积分（`accounts.json` 里没有它）；账号页 / 简报页 / 接管页读的
+    /// `credit_snapshot` 都是这一个投影。
+    pub credit_snapshot: Option<CreditSnapshot>,
     pub origin: &'static str,
     /// 云端池里现在也有这个账号吗（按 key 比对最近一次成功同步的云端活跃条目）。
     ///
@@ -467,19 +452,21 @@ pub struct AccountView {
 }
 
 impl AccountView {
-    pub fn of(account: Account) -> Self {
+    pub fn of(account: Account, dir: &Path) -> Self {
+        let credit_snapshot = crate::credit_pool::snapshot(dir, &account.id);
         let origin = crate::broker::origin_of(&account);
         let on_cloud = crate::broker::on_cloud(&account);
         AccountView {
             account,
+            credit_snapshot,
             origin,
             on_cloud,
         }
     }
 }
 
-pub fn view_accounts(accounts: Vec<Account>) -> Vec<AccountView> {
-    accounts.into_iter().map(AccountView::of).collect()
+pub fn view_accounts(accounts: Vec<Account>, dir: &Path) -> Vec<AccountView> {
+    accounts.into_iter().map(|a| AccountView::of(a, dir)).collect()
 }
 
 #[cfg(test)]
@@ -600,7 +587,6 @@ mod tests {
             device_id: Some("e6fb29121995483988b3f6cff4b9ff1c".into()),
             machine_id: None,
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         };
@@ -625,7 +611,6 @@ mod tests {
             device_id: None,
             machine_id: None,
             created_at: "2026-09-14 21:21:50".into(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         };
@@ -633,5 +618,38 @@ mod tests {
         assert_eq!(a.id, "keep-me");
         assert_eq!(a.user_id.as_deref(), Some("2807498532739475"));
         assert_eq!(a.created_at, "2026-09-14 21:21:50");
+    }
+
+    /// 账号本体**不许**再存积分快照（它只在缓存池里，由 `AccountView` 投影）。
+    /// 反过来视图必须带上 `credit_snapshot` 且与账号字段扁平同级（前端 JSON 形状不变）。
+    #[test]
+    fn account_never_stores_credits_and_view_projects_them_flat() {
+        let dir = std::env::temp_dir().join(format!(
+            "twa-account-view-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = Account {
+            id: "a1".into(),
+            name: "主号".into(),
+            phone: None,
+            user_id: None,
+            token: "t".into(),
+            refresh_token: None,
+            expires_at: None,
+            refresh_expires_at: None,
+            device_id: None,
+            machine_id: None,
+            created_at: "2026-09-14 21:21:50".into(),
+            invalidated_at: None,
+            renew_blocked_until: None,
+        };
+        let account_json = serde_json::to_value(&a).unwrap();
+        assert!(account_json.get("credit_snapshot").is_none(), "{account_json}");
+
+        // 未经池写入 ⇒ 视图投影为空
+        let empty_view = serde_json::to_value(AccountView::of(a.clone(), &dir)).unwrap();
+        assert!(empty_view.get("credit_snapshot").is_some_and(|v| v.is_null()), "{empty_view}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

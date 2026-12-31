@@ -452,6 +452,10 @@ input.port-input:disabled {
   font-size: var(--fs-micro);
   font-variant-numeric: var(--tnum);
 }
+/* 聚合行时间显示为区间（`16:07:34 - 16:08:34`），整列统一加宽保证时间列对齐 */
+.feed:has(.feed-time.range) .feed-time {
+  width: 140px;
+}
 .feed-label {
   flex: 0 0 auto;
   padding: 2px 9px;

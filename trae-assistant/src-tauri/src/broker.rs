@@ -1277,7 +1277,6 @@ pub fn account_from_item(item: &PoolItem) -> Account {
         device_id: None,
         machine_id: None,
         created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        credit_snapshot: None,
         invalidated_at: item.invalidated_at,
         renew_blocked_until: None,
     }
@@ -1472,7 +1471,8 @@ fn adopt(account: &mut Account, item: &PoolItem, class: RenewClass, now: i64) ->
     };
     if !(overwrite && differs) {
         let mut touched = false;
-        if account.refresh_token.is_none() && !item.refresh_token.trim().is_empty() {
+        let rt_backfilled = account.refresh_token.is_none() && !item.refresh_token.trim().is_empty();
+        if rt_backfilled {
             account.refresh_token = Some(item.refresh_token.clone());
             touched = true;
         }
@@ -1485,8 +1485,17 @@ fn adopt(account: &mut Account, item: &PoolItem, class: RenewClass, now: i64) ->
                 touched = true;
             }
         }
-        if account.refresh_expires_at.is_none() && item.rt_expires_at.is_some() {
-            account.refresh_expires_at = item.rt_expires_at;
+        // 只补空：已有续签到期时间就不动。唯一的例外是刚补进来一条**新 RT**（本地原来没有 RT）——
+        // 那属于新链，必须只信池里给的到期时间（缺则清空旧值，不能粘着旧链的日期）。
+        let rt_exp = if rt_backfilled {
+            item.rt_expires_at
+        } else if account.refresh_expires_at.is_none() {
+            item.rt_expires_at
+        } else {
+            account.refresh_expires_at
+        };
+        if rt_exp != account.refresh_expires_at {
+            account.refresh_expires_at = rt_exp;
             touched = true;
         }
         if account.phone.is_none() && !item.phone.trim().is_empty() {
@@ -1502,10 +1511,18 @@ fn adopt(account: &mut Account, item: &PoolItem, class: RenewClass, now: i64) ->
         account.token = item.access_token.clone();
     }
     if !item.refresh_token.trim().is_empty() {
+        let rt_changed =
+            item.refresh_token.trim() != account.refresh_token.as_deref().unwrap_or("").trim();
         account.refresh_token = Some(item.refresh_token.clone());
+        account.refresh_expires_at = crate::renew::rt_expires_after_rotation(
+            rt_changed,
+            item.rt_expires_at,
+            account.refresh_expires_at,
+        );
+    } else if item.rt_expires_at.is_some() {
+        account.refresh_expires_at = item.rt_expires_at;
     }
     account.expires_at = item_expiry(item).or(account.expires_at);
-    account.refresh_expires_at = item.rt_expires_at.or(account.refresh_expires_at);
     // 新票在手：本机的活性/冷却标记一并清掉 —— 换血本身就是对死锁的解除
     account.invalidated_at = None;
     account.renew_blocked_until = None;
@@ -2882,7 +2899,6 @@ mod tests {
             device_id: None,
             machine_id: None,
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }
@@ -3020,6 +3036,35 @@ mod tests {
         assert_eq!(a.token, "new");
         assert_eq!(a.refresh_token.as_deref(), Some("rt-new"));
         assert_eq!(a.expires_at, Some(2_000));
+    }
+
+    /// 池里带来了新 RT 但没带 `rt_expires_at`：本地旧的续签到期时间属于旧链，必须清掉，
+    /// 否则会拿旧日期把刚换来的活链判死。
+    #[test]
+    fn adopting_new_rt_without_expiry_clears_stale_field() {
+        let mut a = acct("n", Some("138"), "old");
+        a.expires_at = Some(1_000);
+        a.refresh_token = Some("rt-rt-old".into());
+        a.refresh_expires_at = Some(9_000);
+        let mut it = item("138", "new", Some(2_000));
+        it.rt_expires_at = None;
+        assert!(adopt(&mut a, &it, RenewClass::Cloud, 0));
+        assert_eq!(a.refresh_token.as_deref(), Some("rt-new"));
+        assert_eq!(a.refresh_expires_at, None, "旧链的到期时间不能粘到新链上");
+    }
+
+    /// 池里 RT 与本地相同且没带到期时间：沿用本地已知值。
+    #[test]
+    fn adopting_same_rt_without_expiry_keeps_known_field() {
+        let mut a = acct("n", Some("138"), "old");
+        a.expires_at = Some(1_000);
+        a.refresh_token = Some("rt-rt-old".into());
+        a.refresh_expires_at = Some(9_000);
+        let mut it = item("138", "new", Some(2_000));
+        it.refresh_token = "rt-rt-old".into();
+        it.rt_expires_at = None;
+        assert!(adopt(&mut a, &it, RenewClass::Cloud, 0));
+        assert_eq!(a.refresh_expires_at, Some(9_000));
     }
 
     // ── 失效抢救（2026-10-08「本地死票锁死」事故的主修）─────────────────

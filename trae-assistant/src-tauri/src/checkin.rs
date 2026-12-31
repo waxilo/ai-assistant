@@ -117,8 +117,7 @@ pub struct AccountStatus {
     /// 它就是「智能接管」选号的**第一排序键**（到期最早者优先，见 `proxy::pick_index`），
     /// 所以必须露到界面上，否则用户无法核对这条规则是否生效。
     pub earliest_expiry_ms: Option<i64>,
-    /// 逐额度包明细（名称 / 剩余 / 到期）：与 `Account.credit_snapshot.packages` 同一份，
-    /// 随实时状态一并下发，前端不必再合并两处取数。
+    /// 逐额度包明细（名称 / 剩余 / 到期）：来自积分缓存池，随实时状态一并下发。
     #[serde(default)]
     pub packages: Vec<crate::accounts::CreditPackage>,
     pub message: String,
@@ -479,7 +478,7 @@ pub struct ResourceView {
     pub packages: Vec<crate::ledger::PkgView>,
     /// 剩余积分；不限量 / 未知为 `None`
     pub credits: Option<f64>,
-    /// 不限量（存在 `credits_limit = -1` 的包）—— 随采样回写账号快照用
+    /// 不限量（存在 `credits_limit = -1` 的包）
     pub unlimited: bool,
     /// 最早过期时间（毫秒）；未知为 `None`
     pub earliest_expiry_ms: Option<i64>,
@@ -512,8 +511,8 @@ pub async fn fetch_resource_view_with(client: &reqwest::Client, account: &Accoun
 ///
 /// 返回是否有变化（调用方把它当落盘的「脏」信号）。清除必须以「真的读到数据」为准 ——
 /// 网络/限流失败（`Other`）既不记也不清，「不知道」不下结论。
-pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
-    if view.auth_rejected {
+pub fn apply_liveness(account: &mut Account, got: bool, auth_rejected: bool) -> bool {
+    if auth_rejected {
         // 官方亲自 401：这张票在哪个绑池机器上都不能再用了 —— 异步上报云端判死
         crate::broker::report_invalid_token_bg(&account.token);
         if account.invalidated_at.is_none() {
@@ -522,7 +521,6 @@ pub fn apply_liveness(account: &mut Account, view: &ResourceView) -> bool {
         }
         return false;
     }
-    let got = view.credits.is_some() || view.unlimited || view.earliest_expiry_ms.is_some();
     if got && account.invalidated_at.is_some() {
         account.invalidated_at = None;
         return true;
@@ -608,16 +606,6 @@ pub fn to_credit_packages(packages: Vec<crate::ledger::PkgView>) -> Vec<crate::a
             })
         })
         .collect()
-}
-
-/// 把 `ResourceView` 投影成积分快照（账号页展示 / 接管选号共用同一口径）。
-pub fn credit_snapshot_of(view: &ResourceView) -> crate::accounts::CreditSnapshot {
-    crate::accounts::CreditSnapshot::now(
-        view.credits.map(|c| c.round() as i64),
-        view.unlimited,
-        view.earliest_expiry_ms,
-        to_credit_packages(view.packages.clone()),
-    )
 }
 
 /// 对一个账号执行签到。
@@ -822,7 +810,6 @@ mod tests {
             device_id: Some("dev".into()),
             machine_id: Some("mach".into()),
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         };
@@ -842,7 +829,6 @@ mod tests {
             device_id: device_id.map(str::to_string),
             machine_id: Some("mach".into()),
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }
@@ -1041,7 +1027,6 @@ mod real_tests {
             device_id: a.device_id.clone(),
             machine_id: a.machine_id.clone(),
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }

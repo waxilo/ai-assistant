@@ -106,7 +106,6 @@ mod tests {
             device_id: None,
             machine_id: None,
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }

@@ -76,7 +76,8 @@ pub(crate) async fn sync_pool_if_bound(dir: &Path, force: bool) {
 
 #[tauri::command]
 pub fn list_accounts(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>, String> {
-    Ok(accounts::view_accounts(accounts::load_accounts(&try_data_dir(&app)?)))
+    let dir = try_data_dir(&app)?;
+    Ok(accounts::view_accounts(accounts::load_accounts(&dir), &dir))
 }
 
 /// 按需回源补全账号资料（占位名 / 脱敏手机号 → 服务端 `ScreenName` / `NonPlainTextMobile`），
@@ -87,7 +88,10 @@ pub fn list_accounts(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>
 pub async fn refresh_account_profiles(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView>, String> {
     let dir = try_data_dir(&app)?;
     sync_pool_if_bound(&dir, true).await;
-    Ok(accounts::view_accounts(crate::profile::sync_profiles(&dir).await))
+    Ok(accounts::view_accounts(
+        crate::profile::sync_profiles(&dir).await,
+        &dir,
+    ))
 }
 
 /// 导入账号（去重后追加）。
@@ -160,7 +164,7 @@ pub async fn import_accounts(app: tauri::AppHandle, accounts: Vec<Account>) -> R
     if broker::bound() {
         let _ = broker::sync(&dir, true).await;
     }
-    Ok(accounts::view_accounts(list))
+    Ok(accounts::view_accounts(list, &dir))
 }
 
 #[tauri::command]
@@ -179,7 +183,7 @@ pub fn remove_account(app: tauri::AppHandle, id: String) -> Result<Vec<accounts:
     if !local_removal_only {
         broker::note_deleted_account(&victim);
     }
-    Ok(accounts::view_accounts(kept))
+    Ok(accounts::view_accounts(kept, &dir))
 }
 
 /// 扫描本机 Trae CN 已登录账号，返回「可导入」列表（不含已在库里的）。
@@ -193,6 +197,7 @@ pub fn discover_local(app: tauri::AppHandle) -> Result<Vec<accounts::AccountView
             .map(Account::from)
             .filter(|a| !accounts::contains_equivalent(&existing, a))
             .collect(),
+        &dir,
     ))
 }
 
@@ -286,11 +291,12 @@ pub async fn checkin_status(app: tauri::AppHandle) -> Result<Vec<checkin::Accoun
     Ok(out)
 }
 
-/// 逐账号的采集体：续签 + 签到状态 + 额度用量，快照有变就写回账号并报「脏」。
+/// 逐账号的采集体：续签 + 签到状态 + 额度用量入池，返回该账号状态。
 ///
 /// 从 [`checkin_status`] 里抽出来：资源包弹窗的「刷新」按钮要对**单个账号**做
 /// 一模一样的一轮采集（[`refresh_account_status`]），两份实现必然漂移，所以只留这一份。
-/// 返回 `(该账号的状态快照, 快照是否被更新)`；落盘由调用方统一做（一批只写一次）。
+/// 返回 `(该账号的状态快照, 账号活性标记是否有变)`；落盘由调用方统一做（一批只写一次）。
+/// 积分读数本身由缓存池自己落盘。
 async fn account_status_entry(
     dir: &Path,
     account: &mut Account,
@@ -309,41 +315,23 @@ async fn account_status_entry(
     }
     // ① 今日是否已签到（签到状态接口）
     let status = checkin::query_status(account).await;
-    // ② 账号已有积分（entitlement 用量接口）；拉到就落盘，供界面展示与接管选号
-    let view = checkin::fetch_resource_view_with(client, account).await;
+    // ② 账号已有积分（entitlement 用量接口）→ 经积分缓存池拉取并入池
+    //    （成功写读数，失败只推进尝试时刻、保留旧读数）
+    let outcome =
+        crate::credit_pool::refresh_one(dir, client, account, ledger::Mode::Normal).await;
     // 活性结论就地生效：401 → 标记 `invalidated_at`（broker::adopt 的失效抢救规则靠它），
     // 成功读到数据 → 清除。随下面的「有变才落盘」一起持久化。
-    let mut changed = checkin::apply_liveness(account, &view);
-    // 失败时 `view` 是 Default（credits/unlimited/expiry 全空）—— 必须拦在这一步，
-    // 否则会把已有快照整体覆盖成 `None`。unlimited 账号的 credits 恒为 `None`，
-    // 所以不能只看 credits，三个字段任一有效即算拿到。
-    let got = view.credits.is_some() || view.unlimited || view.earliest_expiry_ms.is_some();
-    if got {
-        let packages = checkin::to_credit_packages(view.packages.clone());
-        let next = accounts::CreditSnapshot::now(
-            view.credits.map(|c| c.round() as i64),
-            view.unlimited,
-            view.earliest_expiry_ms,
-            packages,
-        );
-        let prev = account.credit_snapshot.as_ref();
-        let snap_changed = prev.map(|p| (p.credits, p.unlimited, p.earliest_expiry_ms, p.packages.clone()))
-            != Some((next.credits, next.unlimited, next.earliest_expiry_ms, next.packages.clone()));
-        if snap_changed {
-            account.credit_snapshot = Some(next);
-        }
-        changed |= snap_changed;
-    }
-    // 拉不到（限流 9074 / 掉线）时沿用上次已知的积分，而不是把已有数字抹成未知
-    let snap = account.credit_snapshot.as_ref();
+    let changed = checkin::apply_liveness(account, outcome.got, outcome.auth_rejected);
+    // 界面读数一律从池里读回（拉不到时池里保留上次已知的积分，不抹成未知）
+    let snap = crate::credit_pool::snapshot(dir, &account.id);
     let out = checkin::AccountStatus {
         id: account.id.clone(),
         checked_in: status.as_ref().map(checkin::is_checked_in).unwrap_or(false),
         message: status.as_ref().map(checkin::message_of).unwrap_or_default(),
-        credits: snap.and_then(|s| s.credits),
-        unlimited: snap.map(|s| s.unlimited).unwrap_or(false),
-        earliest_expiry_ms: snap.and_then(|s| s.earliest_expiry_ms),
-        packages: snap.map(|s| s.packages.clone()).unwrap_or_default(),
+        credits: snap.as_ref().and_then(|s| s.credits),
+        unlimited: snap.as_ref().map(|s| s.unlimited).unwrap_or(false),
+        earliest_expiry_ms: snap.as_ref().and_then(|s| s.earliest_expiry_ms),
+        packages: snap.map(|s| s.packages).unwrap_or_default(),
     };
     (out, changed)
 }
@@ -1331,96 +1319,41 @@ pub async fn broker_sync_now(app: tauri::AppHandle) -> Result<broker::SyncReport
 // **采样一次**（写台账）与**固化已经走完的小时**。界面上没有任何「手动生成一条」
 // 的入口 —— 条目只由后台每小时跑一次（`scheduler::maybe_seal_briefing`）产生。
 
-/// 采集阶段：逐账号打一次 `ide_user_ent_usage`，把读数攒起来 —— **不碰台账**。
+/// 统一采样入口：逐账号通过积分缓存池拉一次 `ide_user_ent_usage`（拉取 → 写池），
+/// 并把活性结论（401 标死 / 读到数据清除）回写到账号（有变化才落盘）。
 ///
-/// 采一次要几秒到几十秒（账号之间还要留抖动），而台账锁只能在内存操作期间持有，
-/// 所以「打接口」与「记账」必须分开：这里只负责把读数拿回来，入不入账、按什么口径
-/// 入账由调用方交给 [`ledger::Store::apply`] 决定。
-///
-/// 返回第二项是**采样时刻**：增量按它归属到「采样时刻所属的那个小时」，
-/// 所以必须在这里定下来（而不是入账那一刻），否则跨整点时归属会漂。
-///
-/// ⚠️ 顺带一个副作用：把每次采到的「剩余 / 不限量 / 最早到期」回写到账号列表的
-/// `credit_snapshot`（有变化才落盘）。账号页的积分快照与简报页的「当前剩余」读的
-/// 都是这份数据 —— 不加这一刀，后台每小时采样后「当前剩余」会停在打开应用时
-/// 那个旧值上，简报页开着也不会动。
-pub(crate) async fn fetch_samples(
+/// 账号之间留抖动（[`crate::credit_pool::refresh_many`] 的 `gap = true`）：这是后台
+/// 按小时跑的批量请求，零间隔连发就是脚本形态。`mode` 决定记账口径：
+/// 定时采样走 `Normal`，「开启简报」走 `Baseline`（只对齐基线不记增量）。
+pub(crate) async fn sample_credits(
     dir: &std::path::Path,
     accounts: &[Account],
-) -> (String, Vec<ledger::Reading>) {
+    mode: ledger::Mode,
+) -> crate::credit_pool::RefreshBatch {
     let client = reqwest::Client::new();
-    let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let mut readings = Vec::with_capacity(accounts.len());
+    let batch = crate::credit_pool::refresh_many(dir, &client, accounts, mode, true).await;
+    if let Some(e) = &batch.save_error {
+        crate::logs::push(
+            dir,
+            crate::logs::CAT_SYSTEM,
+            "积分台账",
+            false,
+            format!("积分台账落盘失败：{e}"),
+        );
+    }
+    // 活性结论就地生效，随账号列表「有变才落盘」；积分读数由缓存池自己落盘
     let mut list = accounts::load_accounts(dir);
     let mut dirty = false;
-    for (i, a) in accounts.iter().enumerate() {
-        // 账号之间留抖动：这是后台按小时跑的批量请求，零间隔连发就是脚本形态
-        if i > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        }
-        let view = checkin::fetch_resource_view_with(&client, a).await;
-        readings.push(ledger::Reading {
-            id: a.id.clone(),
-            packages: view.packages.clone(),
-            credits: view.credits,
-            expiry_ms: view.earliest_expiry_ms,
-        });
-        // 与 `checkin_status` 同一套回写口径：拉不到（限流/掉线）沿用上次，不抹成未知。
-        // 失败时 `view` 是 Default（credits/unlimited/expiry 全空）—— 必须拦在这一步，
-        // 否则会把已有快照整体覆盖成 `None`（账号页/简报页的「当前剩余」变「—」）。
-        // unlimited 账号的 credits 恒为 `None`，所以不能只看 credits，三个字段任一有效即算拿到。
-        if let Some(acct) = list.iter_mut().find(|x| x.id == a.id) {
-            // 活性结论就地生效（401 标死 / 读到数据清除），有变就随本批一起落盘
-            dirty |= checkin::apply_liveness(acct, &view);
-            let got =
-                view.credits.is_some() || view.unlimited || view.earliest_expiry_ms.is_some();
-            if got {
-                let packages = checkin::to_credit_packages(view.packages.clone());
-                let next = accounts::CreditSnapshot::now(
-                    view.credits.map(|c| c.round() as i64),
-                    view.unlimited,
-                    view.earliest_expiry_ms,
-                    packages,
-                );
-                let prev = acct.credit_snapshot.as_ref();
-                let changed = prev.map(|p| (p.credits, p.unlimited, p.earliest_expiry_ms, p.packages.clone()))
-                    != Some((next.credits, next.unlimited, next.earliest_expiry_ms, next.packages.clone()));
-                if changed {
-                    acct.credit_snapshot = Some(next);
-                    dirty = true;
-                }
-            }
-        }
+    for (i, out) in batch.outcomes.iter().enumerate() {
+        let Some(acct) = list.iter_mut().find(|x| x.id == accounts[i].id) else {
+            continue;
+        };
+        dirty |= checkin::apply_liveness(acct, out.got, out.auth_rejected);
     }
     if dirty {
-        accounts::save_accounts_noisy(dir, &list, "积分采集");
+        accounts::save_accounts_noisy(dir, &list, "积分采样");
     }
-    (at, readings)
-}
-
-/// 记账阶段：把采集到的读数并入**唯一的内存台账**。
-///
-/// 简报采样与「开启简报」两条路径共用这个收尾；按小时的定时采样走的是
-/// [`crate::scheduler`] 里同一套动作（它还要接着固化时条目）。
-///
-/// `baseline = true` 时改走「只对齐基线」（[`ledger::Mode::Baseline`]）：
-/// 用于「开启简报」—— 那时要的是「从现在开始算」，断档期攒下的量既不归任何小时，
-/// 也不该算进开启后的第一个小时。
-///
-/// 落盘失败不回滚：内存里的值是对的，下一次任意写入都会再落一遍，这里静默即可。
-pub(crate) fn apply_samples(
-    app: &tauri::AppHandle,
-    readings: &[ledger::Reading],
-    at: &str,
-    baseline: bool,
-) {
-    let dir = try_data_dir(app).unwrap_or_default();
-    let mode = if baseline {
-        ledger::Mode::Baseline
-    } else {
-        ledger::Mode::Normal
-    };
-    let _ = ledger::store(&dir).apply(readings, at, mode);
+    batch
 }
 
 /// 把「已经走完、还没固化」的小时从台账固化成时条目（幂等），返回本次新固化的条目。
@@ -1512,7 +1445,7 @@ pub fn credit_briefing_clear(app: tauri::AppHandle) -> Result<(), String> {
 /// 顺序不能反：先采样再清的话，刚采出来的那一段增量会被清掉，而基线已经推到「采完」
 /// 的位置 —— 那一段消耗就永久消失了。
 ///
-/// 采样走 [`ledger::Mode::Baseline`] 而不是正常记账，理由见 [`fetch_samples`]。
+/// 采样走 [`ledger::Mode::Baseline`] 而不是正常记账，理由见 [`sample_credits`]。
 ///
 /// 为什么要立刻落一条起点条目：拨完开关页面上什么都没有的话，用户既看不出「生效了没有」，
 /// 也少了一个可以对照的起点（下一条要等到下一个整点过后的固化）。这条条目带 `baseline`
@@ -1526,9 +1459,9 @@ pub async fn credit_briefing_enable(app: tauri::AppHandle) -> Result<(), String>
     if accounts.is_empty() {
         return Ok(());
     }
-    // 采集在锁外完成，入账一次性做完（Baseline 口径）
-    let (at, readings) = fetch_samples(&dir, &accounts).await;
-    apply_samples(&app, &readings, &at, true);
+    // 通过积分缓存池采样并一次性入池（Baseline 口径：只对齐基线，不记增量）
+    let batch = sample_credits(&dir, &accounts, ledger::Mode::Baseline).await;
+    let at = batch.at;
 
     // 起点条目用刚采到的余额读数（Baseline 把它们写进了台账）。
     // 归属的日期/小时必须与读数入账所用的**同一个 `at`**（`ledger::parse_at` 的规则），

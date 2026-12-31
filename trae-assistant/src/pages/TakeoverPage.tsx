@@ -17,6 +17,7 @@ import type {
   Settings,
 } from "../types";
 import { AccountCell, formatCredits, mmdd, type Toast } from "../common";
+import { groupJournal, shortTime, spanTime } from "../journal";
 import Switch from "../components/Switch";
 import { Dialog } from "../components/Dialog";
 import {
@@ -179,16 +180,6 @@ function eventKind(e: JournalEvent): { label: string; cls: Kind } {
     default:
       return { label: "事件", cls: "restart" };
   }
-}
-
-/**
- * 时间列只保留**必要的精度**：今天的事件给 `HH:MM:SS`，跨天的才带上 `MM-DD`。
- * （后端 `at` 已是本地时间串，`at_ms` 用来判断是不是今天。）
- */
-function shortTime(e: JournalEvent): string {
-  const hms = e.at.length >= 19 ? e.at.slice(11, 19) : e.at;
-  const isToday = new Date(e.at_ms).toDateString() === new Date().toDateString();
-  return isToday ? hms : `${e.at.slice(5, 10)} ${hms.slice(0, 5)}`;
 }
 
 /**
@@ -476,21 +467,10 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
   };
 
   /**
-   * 连续相同（类型 + 内容都一样）的事件聚合成一条并附次数。
-   * 事件流是「新的在前」，相邻即时间连续 —— 重启风暴、心跳重复这类刷屏只会占一行。
+   * 相邻同键事件聚合成一行并附次数：route_start 按「范围 + 账号」归并（积分/备选数变化不断行），
+   * 其余事件要求逐字相同。规则与时间区间见 `../journal`。
    */
-  const grouped = useMemo(() => {
-    const out: { e: JournalEvent; count: number }[] = [];
-    for (const e of events) {
-      const last = out[out.length - 1];
-      if (last && last.e.event === e.event && last.e.detail === e.detail) {
-        last.count += 1;
-      } else {
-        out.push({ e, count: 1 });
-      }
-    }
-    return out.slice(0, 80);
-  }, [events]);
+  const grouped = useMemo(() => groupJournal(events).slice(0, 80), [events]);
 
   /**
    * 异常 / 通知**统一进下面的动态流**，不再在顶部单独占一块红色横幅。
@@ -705,18 +685,27 @@ function TakeoverPage({ settings, update, notify, accounts }: Props) {
                 <span className="feed-detail">{it.detail}</span>
               </li>
             ))}
-            {grouped.map(({ e, count }, i) => {
+            {grouped.map(({ e, oldest, count, account }, i) => {
               const k = eventKind(e);
+              const groupedRow = count > 1;
               return (
                 <li
                   key={`${e.at_ms}-${i}`}
                   className={`feed-item k-${k.cls}`}
-                  title={count > 1 ? `相同事件连续出现 ${count} 次` : undefined}
+                  title={
+                    groupedRow
+                      ? account
+                        ? `账号「${account}」连续使用 ${count} 次`
+                        : `相同事件连续出现 ${count} 次`
+                      : undefined
+                  }
                 >
                   <span className="feed-dot" />
-                  <span className="feed-time">{shortTime(e)}</span>
+                  <span className={`feed-time${groupedRow ? " range" : ""}`}>
+                    {groupedRow ? spanTime(oldest, e) : shortTime(e)}
+                  </span>
                   <span className="feed-label">{k.label}</span>
-                  {count > 1 && <span className="feed-count">×{count}</span>}
+                  {groupedRow && <span className="feed-count">×{count}</span>}
                   <span className="feed-detail">{e.detail}</span>
                 </li>
               );

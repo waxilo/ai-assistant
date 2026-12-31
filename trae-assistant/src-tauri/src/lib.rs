@@ -9,6 +9,7 @@ mod briefing;
 mod broker;
 mod checkin;
 mod commands;
+mod credit_pool;
 mod devicekey;
 mod endpoint;
 mod journal;
@@ -81,6 +82,9 @@ pub fn run() {
             // 设备身份（密钥对 + 设备号）要落盘，续签才能成立 —— 见 `devicekey` 顶部说明
             if let Ok(dir) = commands::try_data_dir(app.handle()) {
                 oauth::set_data_dir(dir.clone());
+                // 积分缓存池：把旧版 accounts.json 里的 `credit_snapshot` 一次性搬进池。
+                // 必须在调度线程 / 续签 / 反代起来之前 —— 它们都会读池。
+                credit_pool::migrate_legacy(&dir);
                 // 凭证池：只读一次 broker.json 里那串 uuid。
                 // **必须在调度线程 / 续签 / 反代起来之前** —— 三者都会读这份内存状态
                 // （读到「未绑定」会静默跳过整池同步）。

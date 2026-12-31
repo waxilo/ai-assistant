@@ -73,8 +73,9 @@ const CONFIG_POLL: Duration = Duration::from_millis(500);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const COOLDOWN_TTL: Duration = Duration::from_secs(10 * 60);
-/// 积分快照缓存时长：选号不必每次都打资源接口。
-const SNAPSHOT_TTL: Duration = Duration::from_secs(600);
+/// 凭证级临时屏蔽时长：上游 401 后该账号（这张票）在这段时间内不再被选中。
+/// 只是「等判死落地 / 等池同步换票」的过渡窗口；换到新票或续签成功后自动解除。
+const AUTH_BLOCK_TTL: Duration = Duration::from_secs(10 * 60);
 const FAILOVER_MAX_TRIES: usize = 3;
 /// 端点覆盖租约续约间隔。
 const LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
@@ -140,6 +141,54 @@ fn cooling(id: &str) -> bool {
         .and_then(|m| m.get(id).copied())
         .map(|t| t.elapsed() < COOLDOWN_TTL)
         .unwrap_or(false)
+}
+
+/// 凭证级临时屏蔽表：account_id → (被上游 401 拒绝的那张 token, 解禁时刻 ms)。
+///
+/// 与限流冷却的区别：401 是**凭证级**的（整张票被拒，与模型/会话无关），所以按账号整体屏蔽；
+/// 键里带上被拒的 token，账号换到新票后自动解除，无需显式清理。
+type AuthBlock = Mutex<HashMap<String, (String, i64)>>;
+fn auth_block_table() -> &'static AuthBlock {
+    static B: OnceLock<AuthBlock> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// 记一条凭证级临时屏蔽（可注入当前时刻，便于单测 TTL），返回解禁时刻（unix 毫秒）。
+fn set_auth_block_at(account_id: &str, token: &str, now: i64) -> i64 {
+    let until = now + AUTH_BLOCK_TTL.as_millis() as i64;
+    if let Ok(mut m) = auth_block_table().lock() {
+        m.retain(|_, (_, u)| *u > now);
+        m.insert(account_id.to_string(), (token.trim().to_string(), until));
+    }
+    until
+}
+
+fn set_auth_block(account_id: &str, token: &str) -> i64 {
+    set_auth_block_at(account_id, token, now_ms())
+}
+
+/// 该账号的这张票在给定时刻是否仍处于临时屏蔽窗口。换票（token 不同）即视为已解除。
+///
+/// 只读（不做清理）——清理放在写入侧，避免查询一个「未来时刻」时把别的账号的记录顺手删掉。
+fn auth_blocked_at(account_id: &str, token: &str, now: i64) -> bool {
+    let Ok(m) = auth_block_table().lock() else {
+        return false;
+    };
+    m.get(account_id)
+        .is_some_and(|(t, u)| *u > now && t == token.trim())
+}
+
+fn auth_blocked(account_id: &str, token: &str) -> bool {
+    auth_blocked_at(account_id, token, now_ms())
+}
+
+/// 401 是否还能换号重试：本轮已试败次数未到上限。
+fn should_auth_failover(ban_len: usize) -> bool {
+    ban_len + 1 < FAILOVER_MAX_TRIES
 }
 
 /// 这次请求的「身份归属范围」= 留痕键从哪来。
@@ -660,15 +709,6 @@ fn available_candidates<T: Clone>(candidates: &[T], is_cooling: impl Fn(&T) -> b
     }
 }
 
-/// 持久化的积分快照是否已过期（决定新会话要不要重新打接口）。
-fn snapshot_stale(snap: Option<&accounts::CreditSnapshot>) -> bool {
-    let Some(snap) = snap else { return true };
-    match chrono::NaiveDateTime::parse_from_str(&snap.fetched_at, "%Y-%m-%d %H:%M:%S") {
-        Ok(t) => (chrono::Local::now().naive_local() - t).num_seconds() >= SNAPSHOT_TTL.as_secs() as i64,
-        Err(_) => true,
-    }
-}
-
 /// 积分展示文案（供接管动态）：**带上到期时间** —— 选号的第一排序键就是它，
 /// 不写出来的话用户没法核对「是不是真的先扣快到期的那个」。
 fn credits_text(info: CreditInfo) -> String {
@@ -751,60 +791,72 @@ async fn choose_account(
     if candidates.is_empty() {
         return None;
     }
+    // 凭证级临时屏蔽（上游 401 后 10 分钟内不再选它；换新票自动解除）。
+    // 软过滤：全员都被屏蔽时仍照常选——让上游裁决也比代理直接 503 有信息量。
+    let candidates = available_candidates(&candidates, |a| auth_blocked(&a.id, &a.token));
     let usable = available_candidates(&candidates, |a| cooling(&a.id));
 
     // 过滤完直接排序：候选集已经把「本轮请求不可用」的账号剔干净了——
     // 被冷却的账号不在里面，冷却一过自动回到候选集，排序规则见 `pick_index`。
 
-    // 1) 快照缺失/过期就从接口重拉并落盘，否则直接用持久化的积分快照
+    // 1) 积分读数只读**缓存池**（账户页展示的就是它）。
+    //    读数缺失/过期才打接口补拉 —— 拉回来的读数统一写回池，再从池读回排序，
+    //    不再往 accounts.json 里塞第二份会各自漂移的副本。
     let ids: Vec<String> = usable.iter().map(|a| a.id.clone()).collect();
-    let mut infos: Vec<CreditInfo> = Vec::with_capacity(usable.len());
-    let mut need_persist = false;
-    for acct in &usable {
-        let mut info = acct
-            .credit_snapshot
-            .as_ref()
-            .map(|s| CreditInfo {
-                expiry_ms: s.earliest_expiry_ms,
-                credits: s.credits,
-                expiring: expiring_credits(s),
-                unlimited: s.unlimited,
-            })
-            .unwrap_or_default();
-        if snapshot_stale(acct.credit_snapshot.as_ref()) {
-            let view = crate::checkin::fetch_resource_view_with(&CLIENT, acct).await;
-            let mut snap = crate::checkin::credit_snapshot_of(&view);
-            // 拉不到就保留上次已知的数字（只把 fetched_at 推新，避免每轮狂打接口），
-            // 否则一次限流就会把已积累的额度信息抹成「未知」，选号随之失去依据
-            if snap.credits.is_none() && !snap.unlimited {
-                if let Some(prev) = acct.credit_snapshot.as_ref() {
-                    snap.credits = prev.credits;
-                    snap.unlimited = prev.unlimited;
-                    snap.earliest_expiry_ms = prev.earliest_expiry_ms;
-                }
-            }
-            info = CreditInfo {
-                expiry_ms: snap.earliest_expiry_ms,
-                credits: snap.credits,
-                expiring: expiring_credits(&snap),
-                unlimited: snap.unlimited,
-            };
-            // 回写持久化快照（含 fetched_at），下次新会话直接读、不必再打接口。
-            // 顺手把**活性结论**落盘：这里是接管热路径上唯一拿账号 token 打官方接口的地方，
-            // 401 只改快照的话，死票要等下一轮状态采集才会被标出来、broker::adopt 才救得了。
-            if let Some(a) = all.iter_mut().find(|a| a.id == acct.id) {
-                crate::checkin::apply_liveness(a, &view);
-                a.credit_snapshot = Some(snap);
-            }
-            need_persist = true;
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let stale: Vec<usize> = {
+        let facts = crate::credit_pool::facts(dir, &ids);
+        (0..usable.len())
+            .filter(|&i| crate::credit_pool::is_stale(facts[i].as_ref(), now_ms))
+            .collect()
+    };
+    if !stale.is_empty() {
+        let targets: Vec<accounts::Account> = stale.iter().map(|&i| usable[i].clone()).collect();
+        let batch = crate::credit_pool::refresh_many(
+            dir,
+            &CLIENT,
+            &targets,
+            crate::ledger::Mode::Normal,
+            false,
+        )
+        .await;
+        if let Some(e) = &batch.save_error {
+            crate::logs::push(
+                dir,
+                crate::logs::CAT_SYSTEM,
+                "积分台账",
+                false,
+                format!("积分台账落盘失败：{e}"),
+            );
         }
-        infos.push(info);
+        // 活性结论回写账号（401 标死 / 读到数据清除）—— 有变化才落盘；
+        // 积分读数本身由池自己持久化。
+        let mut dirty = false;
+        for (k, &i) in stale.iter().enumerate() {
+            let Some(out) = batch.outcomes.get(k) else { continue };
+            if let Some(a) = all.iter_mut().find(|a| a.id == usable[i].id) {
+                dirty |= crate::checkin::apply_liveness(a, out.got, out.auth_rejected);
+            }
+        }
+        if dirty {
+            accounts::save_accounts_noisy(dir, &all, "接管热路径活性回写");
+        }
     }
-    if need_persist {
-        // 这一步同时落的是**活性结论**：401 只改内存的话，下一轮 `broker::adopt`
-        // 就看不到「这张票已死」，救不了它。
-        accounts::save_accounts_noisy(dir, &all, "接管热路径的活性/积分回写");
-    }
+    // 排序依据一律取自**缓存池**（刚补拉过的账号已是新值）；从没读到过的账号用
+    // 默认画像（到期未知、余额未知），排序时自然靠后。
+    let facts = crate::credit_pool::facts(dir, &ids);
+    let infos: Vec<CreditInfo> = facts
+        .iter()
+        .map(|f| match f {
+            Some(f) => CreditInfo {
+                expiry_ms: f.snapshot.earliest_expiry_ms,
+                credits: f.snapshot.credits,
+                expiring: expiring_credits(&f.snapshot),
+                unlimited: f.snapshot.unlimited,
+            },
+            None => CreditInfo::default(),
+        })
+        .collect();
 
     let Some(idx) = pick_index(&ids, &infos) else {
         return None;
@@ -2177,6 +2229,8 @@ pub(crate) fn handle_transparent(
     let mut passthrough_once = false;
     // 换身份那次被拒的状态码 —— 它同时是「第 ② 步就是回落重发」的标记。
     let mut rejected: Option<u16> = None;
+    // 401 已被临时屏蔽的那次响应：若换不到备用账号（无候选 / 全被 ban），回放它而不是 503。
+    let mut cached_auth_401: Option<reqwest::Response> = None;
     loop {
         let account = if passthrough_once {
             None
@@ -2184,6 +2238,17 @@ pub(crate) fn handle_transparent(
             match tauri::async_runtime::block_on(choose_account(dir, scope.as_ref(), &ban)) {
                 Some(a) => Some(a),
                 None => {
+                    if let Some(resp) = cached_auth_401.take() {
+                        journal::append(
+                            dir,
+                            "proxy_auth_rejected",
+                            &format!(
+                                "上游返回 401（{bare}）：已无可用备用账号，401 原样透传"
+                            ),
+                        );
+                        stream_response_passthrough(stream, resp, &cors, dir, &bare);
+                        return;
+                    }
                     // ⚠️ 事件名是 `takeover_blocked` 而**不是** `proxy_error`：后者属于
                     // 诊断通道（不上界面）。这条是「接管开着却干不了活」，而且出路**只有用户
                     // 能走**（添账号 / 改「参与扣费」白名单）—— 放进诊断日志等于让用户
@@ -2297,24 +2362,39 @@ pub(crate) fn handle_transparent(
                 stream_response_passthrough(stream, resp, &cors, dir, &bare);
                 return;
             }
-            Ok(resp) => {
-                // 池化账号的 token 直接被上游回 401：判死这张票（本机标死 + 上报云端），
-                // 其它绑池机器下一轮同步就不会再拿它打 401。
-                // ⚠️ 上面「换身份被 401/403」的分支不算 —— 那是该域不认换身份（原凭据能过），
-                // 不代表这张票本身已失效，不能误杀。
-                if resp.status().as_u16() == 401 {
-                    if let Some(a) = account.as_ref() {
-                        crate::broker::note_token_rejected(dir, &a.token);
-                        journal::append(
-                            dir,
-                            "proxy_auth_rejected",
-                            &format!(
-                                "上游返回 401（{bare}）：账号「{}」的凭证已判死（后续不再选它）",
-                                account_label(a)
-                            ),
-                        );
-                    }
+            // 池化账号的 token 被上游直接回 401（且不是上面「换身份被拒」那条）：
+            // 判死这张票（本机标死 + 上报云端），同时做**凭证级临时屏蔽**并换号重试，
+            // 让用户的这次请求不因单个账号掉票而失败。
+            Ok(resp) if resp.status() == 401 && account.is_some() => {
+                let a = account.as_ref().expect("account.is_some() 已判过");
+                set_auth_block(&a.id, &a.token);
+                crate::broker::note_token_rejected(dir, &a.token);
+                if should_auth_failover(ban.len()) {
+                    ban.push(a.id.clone());
+                    journal::append(
+                        dir,
+                        "failover",
+                        &format!(
+                            "账号「{}」凭证被上游拒绝（401，{bare}），已临时屏蔽并换备用账号重试",
+                            account_label(a)
+                        ),
+                    );
+                    cached_auth_401 = Some(resp);
+                    continue;
                 }
+                journal::append(
+                    dir,
+                    "proxy_auth_rejected",
+                    &format!(
+                        "上游返回 401（{bare}）：账号「{}」的凭证已判死（后续不再选它），\
+                         已无更多备用账号，401 原样透传",
+                        account_label(a)
+                    ),
+                );
+                stream_response_passthrough(stream, resp, &cors, dir, &bare);
+                return;
+            }
+            Ok(resp) => {
                 stream_response_passthrough(stream, resp, &cors, dir, &bare);
                 return;
             }
@@ -2532,7 +2612,6 @@ mod tests {
             device_id: None,
             machine_id: None,
             created_at: String::new(),
-            credit_snapshot: None,
             invalidated_at: None,
             renew_blocked_until: None,
         }
@@ -2773,6 +2852,43 @@ mod tests {
         assert_eq!(ids(&available_candidates(&all, |_| true)).len(), 3);
     }
 
+    #[test]
+    fn auth_block_scopes_to_account_and_token_and_expires() {
+        let now = 1_800_000_000_000;
+        // 同账号同票 → 屏蔽
+        set_auth_block_at("ab-acct", "tok-old", now);
+        assert!(auth_blocked_at("ab-acct", "tok-old", now));
+        assert!(auth_blocked_at("ab-acct", "tok-old", now + 1));
+        // 换到新票自动解除（同账号不同 token）
+        assert!(!auth_blocked_at("ab-acct", "tok-new", now));
+        // 别的账号不受影响
+        assert!(!auth_blocked_at("ab-other", "tok-old", now));
+        // TTL 一到自动解除（10 分钟）
+        assert!(!auth_blocked_at("ab-acct", "tok-old", now + 10 * 60 * 1000 + 1));
+    }
+
+    #[test]
+    fn auth_blocked_candidates_are_skipped_unless_all_blocked() {
+        let now = 1_800_000_000_000;
+        set_auth_block_at("ab-cand-b", "t", now);
+        let all = vec![acct("ab-cand-a"), acct("ab-cand-b"), acct("ab-cand-c")];
+        let ids = |v: &[accounts::Account]| -> Vec<String> { v.iter().map(|a| a.id.clone()).collect() };
+        let got = ids(&available_candidates(&all, |a| auth_blocked(&a.id, &a.token)));
+        assert_eq!(got, vec!["ab-cand-a".to_string(), "ab-cand-c".to_string()]);
+        // 全员被屏蔽 → 软过滤退回全部：让上游裁决也比代理直接 503 有信息量
+        for id in ["ab-cand-a", "ab-cand-b", "ab-cand-c"] {
+            set_auth_block_at(id, "t", now);
+        }
+        assert_eq!(ids(&available_candidates(&all, |a| auth_blocked(&a.id, &a.token))).len(), 3);
+    }
+
+    #[test]
+    fn auth_failover_only_while_attempts_remain() {
+        assert!(should_auth_failover(0));
+        assert!(should_auth_failover(FAILOVER_MAX_TRIES - 2));
+        assert!(!should_auth_failover(FAILOVER_MAX_TRIES - 1));
+    }
+
     /// 造一个积分画像：`(到期毫秒, 剩余积分)`。
     ///
     /// `expiring` 直接取总剩余，模拟「没有逐包明细 → 退回总剩余」的退路；
@@ -2891,29 +3007,6 @@ mod tests {
         let infos3 = vec![info(Some(100), Some(0)), info(Some(200), Some(0))];
         assert_eq!(pick_index(&ids2, &infos3), Some(0));
         assert_eq!(pick_index(&[], &[]), None, "没有账号就没有下标");
-    }
-
-    #[test]
-    fn snapshot_staleness_drives_refetch() {
-        assert!(snapshot_stale(None), "没有快照必须重取");
-        let fresh = accounts::CreditSnapshot::now(Some(150), false, None, Vec::new());
-        assert!(!snapshot_stale(Some(&fresh)));
-        let old = accounts::CreditSnapshot {
-            credits: Some(1),
-            unlimited: false,
-            earliest_expiry_ms: None,
-            fetched_at: "2000-01-01 00:00:00".into(),
-            packages: Vec::new(),
-        };
-        assert!(snapshot_stale(Some(&old)), "过期快照必须重取");
-        let malformed = accounts::CreditSnapshot {
-            credits: None,
-            unlimited: false,
-            earliest_expiry_ms: None,
-            fetched_at: "not a time".into(),
-            packages: Vec::new(),
-        };
-        assert!(snapshot_stale(Some(&malformed)), "时间戳无法解析时按过期处理");
     }
 
     #[test]
