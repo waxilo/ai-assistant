@@ -39,7 +39,7 @@ import {
 import { Row } from "../components/SettingsControls";
 import Switch from "../components/Switch";
 import { Dialog } from "../components/Dialog";
-import { displayDetail, groupJournal } from "../journal";
+import { displayDetail, groupJournal, shortTime, spanTime } from "../journal";
 
 /** 事件类型 → 界面标签与配色 */
 function eventKind(e: JournalEvent): {
@@ -70,16 +70,6 @@ function eventKind(e: JournalEvent): {
 /** 全选归一：列表覆盖全部账号时存空（= 默认全选，新增账号自动可扣费） */
 function normalizeBilling(list: string[], allIds: string[]): string[] {
   return allIds.length > 0 && list.length === allIds.length ? [] : list;
-}
-
-/**
- * 时间列只保留**必要的精度**：今天的事件给 `HH:MM:SS`，跨天的才带上 `MM-DD`。
- * （后端 `at` 已是本地时间串，`at_ms` 用来判断是不是今天。）
- */
-function shortTime(e: JournalEvent): string {
-  const hms = e.at.length >= 19 ? e.at.slice(11, 19) : e.at;
-  const isToday = new Date(e.at_ms).toDateString() === new Date().toDateString();
-  return isToday ? hms : `${e.at.slice(5, 10)} ${hms.slice(0, 5)}`;
 }
 
 /** 账号的积分摘要（扣费账号弹窗每行右侧）：余额 + 最早到期天数 */
@@ -560,7 +550,7 @@ export function TakeoverPage({
     : "开启后对话自动按备选账号分流扣费";
 
   /**
-   * 事件流聚合（逐字相同的刷屏、以及同一账号本次接管服务过的会话数），见 [`groupJournal`]。
+   * 事件流聚合（**相邻**且同键的事件并成一行，换账号/换模型即断开），见 [`groupJournal`]。
    * 不截断末尾：后端已把日志限定在「一次接管会话」内，整段历史都值得看。
    */
   const rows = useMemo(() => groupJournal(events), [events]);
@@ -799,7 +789,7 @@ export function TakeoverPage({
           <div className="feed-empty">暂无动态</div>
         ) : (
           <ul className="feed">
-            {rows.map(({ e, count, account }, i) => {
+            {rows.map(({ e, oldest, count, account }, i) => {
               const k = eventKind(e);
               // 正文取最新那条的原文（只抹掉看不懂的会话号）：一眼看得出用的是哪个号、用了几次
               return (
@@ -808,14 +798,16 @@ export function TakeoverPage({
                   className={`feed-item k-${k.cls}`}
                   title={
                     account && count > 1
-                      ? `账号「${account}」本次接管共服务 ${count} 个会话`
+                      ? `账号「${account}」连续使用 ${count} 次`
                       : count > 1
                       ? `相同事件连续出现 ${count} 次`
                       : undefined
                   }
                 >
                   <span className="feed-dot" />
-                  <span className="feed-time">{shortTime(e)}</span>
+                  <span className={`feed-time${count > 1 ? " range" : ""}`}>
+                    {count > 1 ? spanTime(oldest, e) : shortTime(e)}
+                  </span>
                   <span className="feed-label">{k.label}</span>
                   {count > 1 && <span className="feed-count">×{count}</span>}
                   <span className="feed-detail">{displayDetail(e)}</span>

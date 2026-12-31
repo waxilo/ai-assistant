@@ -512,6 +512,11 @@ input.port-input:disabled {
   font-variant-numeric: var(--tnum);
   white-space: nowrap;
 }
+/* 聚合行的时间是区间（`16:07:34 - 16:08:34`），列宽要能放下；
+   一旦列表里出现区间行，整列统一加宽，标签列仍然对齐。 */
+.feed:has(.feed-time.range) .feed-time {
+  width: 140px;
+}
 .feed-label {
   flex: 0 0 auto;
   padding: 2px 9px;
