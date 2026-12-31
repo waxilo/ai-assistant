@@ -38,8 +38,8 @@
 //! 关闭开关或改端口即自动解绑/重绑，无需重启应用。
 
 use crate::accounts;
-use crate::checkin::fetch_resource_view;
 use crate::commands;
+use crate::credit_pool;
 use crate::ledger;
 use crate::stealth;
 use chrono;
@@ -53,8 +53,6 @@ use std::time::{Duration, Instant};
 
 /// WorkBuddy 对话请求带的会话标识，用作粘滞键
 pub const CONV_HEADER: &str = "X-Conversation-Id";
-/// 积分快照缓存时长：路由决策不必每次都打资源接口
-const SNAPSHOT_TTL: Duration = Duration::from_secs(600);
 /// 同一会话多久没新请求就释放粘滞（换回按积分重新选）
 const STICKY_TTL: Duration = Duration::from_secs(30 * 60);
 /// accept 空轮询间隔（非阻塞监听）：它直接等于「请求到达 → 被 accept」的额外延迟
@@ -1701,22 +1699,6 @@ fn sticky_put(conv: &str, model: Option<&str>, account_id: String) -> bool {
     false
 }
 
-/// 台账里的积分读数是否过期（决定新会话要不要重新打资源接口）。
-///
-/// 判据是读数时刻（`credits.at`）—— 读数本身存在积分台账里，与账户管理页显示的是同一个数。
-fn snapshot_stale(at: Option<&str>) -> bool {
-    let Some(at) = at else { return true };
-    match chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|t| t.and_local_timezone(chrono::Local).single())
-    {
-        Some(t) => {
-            chrono::Local::now().timestamp() - t.timestamp() >= SNAPSHOT_TTL.as_secs() as i64
-        }
-        None => true,
-    }
-}
-
 /// 扣费候选集过滤（纯函数，便于单测）：设置里勾了谁，谁才有资格被扣费。
 ///
 /// - 勾选列表为空 = 不限制，全部账号都可作为备选；
@@ -1769,7 +1751,7 @@ async fn choose_account(
     if all.is_empty() {
         return None;
     }
-    // 这里**不给账号配积分读数**：路由排序直接用台账本身（见下方 `store.fact_of`），
+    // 这里**不给账号配积分读数**：路由排序直接用缓存池本身（见下方 `credit_pool::facts`），
     // 在这儿再配一份投影就是第二个会漂移的口径 —— 而漂移正是这次要消掉的东西。
     let candidates = billing_candidates(&all, &settings.billing_account_ids);
     // 已被官方 401 判死的账号不再参与选号（直到续签/同步换到新票把标记清掉）
@@ -1793,55 +1775,44 @@ async fn choose_account(
     // 过滤完直接排序：候选集已经把「本轮请求不可用」的账号剔干净了——
     // 出事模型被冷却的账号不在里面（换模型则全员在），排序规则见 `pick_index`。
 
-    // 1) 积分事实只看台账（账户管理页显示的就是它）。
-    //    读数缺失/过期就用同一次拉取刷新 —— 拉回来的东西**写进台账**，
+    // 1) 积分事实只读**缓存池**（账户管理页显示的就是它）。
+    //    读数缺失/过期才打接口补拉 —— 拉回来的读数统一写回池，再从池读回排序，
     //    不再往 accounts.json 里塞第二份会各自漂移的副本。
     let ids: Vec<String> = usable.iter().map(|a| a.id.clone()).collect();
-    // 采集（打接口）在锁外，记账一次性完成 —— 理由见 `commands::fetch_samples`。
-    // 这一步是「顺手补拉过期读数」：拉回来的东西写进唯一那本台账，
-    // 不再往 accounts.json 里塞第二份会各自漂移的副本。
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    // 快照（含资源包过期时间）**统一从全局台账读**：账户展示的「剩余 / 过期时间」、
-    // 简报页的「当前剩余」、这里的路由排序，问的都是同一份。
-    // 不再看 `Account` 上那份投影副本 —— 两份读数一旦各自演化，就会回到
-    // 「按旧快照路由、界面显示新数」的老问题。
-    let store = ledger::store(dir);
-    let snaps: Vec<Option<ledger::CreditFact>> =
-        usable.iter().map(|a| store.fact_of(&a.id)).collect();
-    let mut readings: Vec<ledger::Reading> = Vec::new();
+    let snaps = credit_pool::facts(dir, &ids);
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let stale: Vec<usize> = (0..usable.len())
+        .filter(|&i| credit_pool::is_stale(snaps[i].as_ref(), now_ms))
+        .collect();
     // 本轮顺手拉积分时被官方 401 拒绝的 token：等账号落盘之后再标死/上报，
     // 避免与下面「选中账号续签成功 → 重新保存」互相覆盖。
     let mut rejected_tokens: Vec<String> = Vec::new();
-    for (i, acct) in usable.iter().enumerate() {
-        // 快照还新鲜就不打这一趟接口（`None` = 从没读到过，同样要拉）
-        if !snapshot_stale(snaps[i].as_ref().map(|f| f.at.as_str())) {
-            continue;
-        }
-        let host = commands::account_host(acct);
-        let view = fetch_resource_view(&API_CLIENT, &host, &acct.token).await;
-        if view.auth_rejected {
-            rejected_tokens.push(acct.token.clone());
-        }
-        readings.push(ledger::Reading {
-            id: acct.id.clone(),
-            packages: view.packages,
-            credits: view.credits,
-            expiry_ms: view.earliest_expiry_ms,
-        });
-    }
-    if !readings.is_empty() {
-        // 落盘失败只意味着「下次新会话还得再拉一次」，不影响本次路由 ——
-        // 内存里的值是对的，下一次任意写入都会再落一遍。
-        if let Err(e) = store.apply(&readings, &now, ledger::Mode::Normal) {
+    if !stale.is_empty() {
+        let targets: Vec<credit_pool::Target> = stale
+            .iter()
+            .map(|&i| credit_pool::Target {
+                id: usable[i].id.clone(),
+                host: commands::account_host(&usable[i]),
+                token: usable[i].token.clone(),
+            })
+            .collect();
+        let batch = credit_pool::refresh_many(dir, &API_CLIENT, &targets, ledger::Mode::Normal, false)
+            .await;
+        if let Some(e) = &batch.save_error {
             eprintln!("积分台账落盘失败：{e}");
         }
+        for (k, &i) in stale.iter().enumerate() {
+            if batch.outcomes.get(k).is_some_and(|o| o.auth_rejected) {
+                rejected_tokens.push(usable[i].token.clone());
+            }
+        }
     }
-    // 排序依据一律取自**唯一那本台账**（刚补拉过的账号已经是新值）；
-    // 从没读到过的账号用 `CreditFact::default()`（两栏都是 `None`），`pick_index`
-    // 会把它排到最后。顺序必须与 `ids` 严格一一对应，所以不能 `filter_map` 掉。
-    let infos: Vec<ledger::CreditFact> = usable
-        .iter()
-        .map(|a| store.fact_of(&a.id).unwrap_or_default())
+    // 排序依据一律取自**缓存池**（刚补拉过的账号已是新值）；从没读到过的账号用
+    // `CreditFact::default()`（两栏都是 `None`），`pick_index` 会把它排到最后。
+    // 顺序必须与 `ids` 严格一一对应，所以不能 `filter_map` 掉。
+    let infos: Vec<ledger::CreditFact> = credit_pool::facts(dir, &ids)
+        .into_iter()
+        .map(Option::unwrap_or_default)
         .collect();
 
     let picked = pick_index(&ids, &infos)?;

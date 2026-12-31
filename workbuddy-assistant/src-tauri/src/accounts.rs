@@ -15,11 +15,11 @@ pub struct CheckinRecord {
     /// **本次签到那一刻**读到的账号剩余积分（`get-user-resource` 汇总，可能是小数；
     /// 取不到为 None）。
     ///
-    /// ⚠️ 它**不是**「当前余额」—— 当前余额只存在于积分台账里（见 [`Account::credits`]），
-    /// 因为只有台账同时知道「读到了多少」和「什么时候读到的」。
+    /// ⚠️ 它**不是**「当前余额」—— 当前余额只存在于积分缓存池里（见 [`Account::credits`]），
+    /// 因为只有缓存池同时知道「读到了多少」和「什么时候读到的」。
     ///
-    /// 两个出口：签到时间线（`logs::push` 把签到结果连同这条消息写进统一日志流）；
-    /// 账户列表在台账还没有该账号读数时兜底（刚升级上来、首次采样还没跑）。
+    /// 现状：签到顺手读到的完整视图已直接写入 [`crate::credit_pool`] 缓存池；本字段仅保留为
+    /// 签到时间线的展示值，前端不再用它兜底积分（`src/credits.ts` 只认池的投影）。
     /// **写点只有签到本身** —— 刷新不再回填它，否则会给这条记录的时刻配上不属于它的读数。
     #[serde(default)]
     pub balance: Option<f64>,
@@ -125,9 +125,9 @@ pub struct AccountView {
 }
 
 impl AccountView {
-    /// 给一个账号配上它当前的积分读数与来源。
+    /// 给一个账号配上它当前的积分读数与来源（读数一律取积分缓存池）。
     pub fn of(account: Account, dir: &Path) -> Self {
-        let credits = ledger::store(dir).fact_of(&account.id);
+        let credits = crate::credit_pool::fact(dir, &account.id);
         let origin = crate::broker::origin_of(&account);
         let on_cloud = crate::broker::on_cloud(&account);
         let bound_device_id = crate::device::bound_for(dir, &account);

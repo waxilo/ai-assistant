@@ -320,10 +320,9 @@ fn record_view(led: &mut AcctLedger, credits: Option<f64>, expiry_ms: Option<i64
     if credits.is_none() {
         return;
     }
-    led.credits = credits;
+    record_credits(led, credits, at);
     // 余额为零/未知时这里就是 None：路由该把它当「没存量」，而不是留着上一次的过期时间。
     led.earliest_expiry_ms = expiry_ms;
-    led.credits_at = at.to_string();
 }
 
 /// 一次观测要按哪种口径并进台账。
@@ -616,19 +615,6 @@ impl Store {
         })
     }
 
-    /// 只记「剩余积分」读数（签到那条路径：没有逐包明细）。
-    ///
-    /// 与 [`Store::apply`] 的区别是**不碰最早过期时间**：签到接口不返回包的过期时间，
-    /// 顺手清掉只会让接管路由的排序依据丢一次（见 [`record_credits`]）。
-    /// 每项是 `(账号 id, 余额, 读数时刻)` —— 时刻逐条不同，签到是一个账号一个账号走的。
-    pub fn apply_credits(&self, readings: &[(String, f64, String)]) -> std::io::Result<()> {
-        self.update(|led| {
-            for (id, balance, at) in readings {
-                record_credits(led.accts.entry(id.clone()).or_default(), Some(*balance), at);
-            }
-        })
-    }
-
     /// 某个账号的积分事实（只投影一条，不把整本台账搬出来）
     pub fn fact_of(&self, id: &str) -> Option<CreditFact> {
         self.read(|led| fact(led, id))
@@ -655,7 +641,7 @@ impl Store {
         self.led.try_lock().is_ok()
     }
 
-    fn open(dir: PathBuf) -> Self {
+    pub(crate) fn open(dir: PathBuf) -> Self {
         let led = load_ledger(&dir);
         Store {
             dir,
@@ -1122,43 +1108,6 @@ mod tests {
         let on_disk = load_ledger(&dir);
         assert_eq!(on_disk.accts["a2"].used(), 10.0);
         assert_eq!(on_disk.accts["a2"].credits, Some(40.0));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// 签到那条路径只带回余额，**不许碰最早过期时间** —— 它不知道包的过期时刻，
-    /// 顺手清掉会让接管路由的排序依据丢一次。
-    #[test]
-    fn the_store_keeps_the_expiry_hint_on_a_credits_only_write() {
-        let dir = std::env::temp_dir().join(format!("wba-store2-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
-        store
-            .apply(
-                &[Reading {
-                    id: "a1".into(),
-                    packages: vec![pkg("p", 100.0, 0.0, "d")],
-                    credits: Some(100.0),
-                    expiry_ms: Some(1789954208000),
-                }],
-                "2026-09-16 10:00:00",
-                Mode::Normal,
-            )
-            .unwrap();
-        assert_eq!(
-            store.fact_of("a1").unwrap().earliest_expiry_ms,
-            Some(1789954208000)
-        );
-
-        store
-            .apply_credits(&[("a1".into(), 90.0, "2026-09-16 11:00:00".into())])
-            .unwrap();
-        let f = store.fact_of("a1").unwrap();
-        assert_eq!(f.credits, Some(90.0));
-        assert_eq!(f.at, "2026-09-16 11:00:00", "读数与时刻要跟上");
-        assert_eq!(
-            f.earliest_expiry_ms,
-            Some(1789954208000),
-            "签到不知道过期时间，不能把它清掉"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 

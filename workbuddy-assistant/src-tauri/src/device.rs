@@ -643,8 +643,12 @@ mod tests {
         assert_eq!(h.get("X-Device-Name").unwrap(), "My%20Mac");
         assert_eq!(h.get("X-Client-Version").unwrap(), "5.13.2");
         assert_eq!(h.get("X-Client-Product").unwrap(), "WorkBuddy");
-        assert_eq!(h.get("X-Client-Platform").unwrap(), "macos");
-        // 这里只出现桌面平台声明（macos），不携带计费接口的 `web` 值
+        assert_eq!(
+            h.get("X-Client-Platform").unwrap(),
+            client_platform_name(),
+            "平台头随构建平台变化（Windows 上是 windows，不是写死的 macos）"
+        );
+        // 这里只出现桌面平台声明，不携带计费接口的 `web` 值
         assert_ne!(h.get("x-client-platform").unwrap(), "web");
     }
 
