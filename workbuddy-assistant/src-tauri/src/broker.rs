@@ -102,6 +102,73 @@ const BROKER_FILE: &str = "broker.json";
 
 // ── 状态 ──────────────────────────────────────────────────────────────────
 
+/// 一条「主列表删除」的本机防拉回记录（[`BrokerConfig::local_removed`]）。
+///
+/// **为什么带时间**：旧版只记一串身份锚点（`Vec<String>`），一旦这个账号在别处被
+/// **重新登录**（云端换了一张新票），老设备的黑名单仍无条件拦截 —— 表现成
+/// 「云端有 6 个、这台设备永远只拉得到 5 个」。新版记下删除时刻，合并时只拦
+/// 「删除那一刻就存在的那份凭据」：
+/// - 云端票是**删除之后重新登录**得来的（`auth_time` 晚于 `removed_at`）⇒ 用户又要它了，
+///   放行并清掉记录；
+/// - 同一次登录的票哪怕已被续签轮换（`iat` / `updated_at` 变新，`auth_time` 不动）⇒ 继续拦；
+/// - `removed_at: None` = 旧版遗留的无时间记录，无法判断 ⇒ 视为已失效放行一次（自愈）。
+///
+/// 判据收在 [`local_removal_verdict`] 一处，合并（[`merge_pool_items`]）与界面标记
+/// （[`cloud_view`]）共用，不允许两边各写一套。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct LocalRemoval {
+    /// 同一次删除记下的全部身份锚点（key / phone / `sub:<JWT sub>`）
+    pub anchors: Vec<String>,
+    /// 删除时刻（毫秒）；`None` = 旧版遗留（没有时间，无从判断是否已重新登录）
+    pub removed_at: Option<i64>,
+}
+
+impl LocalRemoval {
+    /// 记录里是否带这个锚点（按 key 精确或同身份手机号匹配）
+    fn has_anchor(&self, key: &str) -> bool {
+        let key = key.trim();
+        !key.is_empty()
+            && self
+                .anchors
+                .iter()
+                .any(|a| a.trim() == key || phones_same_identity(a, key))
+    }
+
+    /// 给人看的标识：优先非 `sub:` 锚点（手机号 / key 更好认），没有才退回第一个
+    fn label(&self) -> String {
+        self.anchors
+            .iter()
+            .find(|a| !a.trim().starts_with("sub:"))
+            .or_else(|| self.anchors.first())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// 反序列化兼容旧版 `Vec<String>`（每条是一个无时间的锚点）与新结构两种形态。
+impl<'de> Deserialize<'de> for LocalRemoval {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Legacy(String),
+            Record {
+                #[serde(default)]
+                anchors: Vec<String>,
+                #[serde(default)]
+                removed_at: Option<i64>,
+            },
+        }
+        Ok(match Wire::deserialize(d)? {
+            Wire::Legacy(anchor) => LocalRemoval {
+                anchors: vec![anchor],
+                removed_at: None,
+            },
+            Wire::Record { anchors, removed_at } => LocalRemoval { anchors, removed_at },
+        })
+    }
+}
+
 /// 落盘配置：绑定 + 来源标记 —— 见模块头「落盘只有两样」。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -143,12 +210,16 @@ pub struct BrokerConfig {
     /// 不带它（服务端把没出现的条目记成逻辑删除墓碑）。主列表删除绝不写这里。
     /// 绑定别的池时整组作废（key 是跟池走的东西）。
     pub deleted_keys: Vec<String>,
-    /// 主列表删除的账号 key：**纯本机防拉回黑名单**，永不上传、永不删云端。
+    /// 主列表删除的账号：**纯本机防拉回黑名单**，永不上传、永不删云端。
     ///
     /// 只用来挡住下一轮同步 `merge_into` 把云端池里的这条又加回本机主列表；
-    /// 提交给云端的整池 `pool` 不读它（云端一条都不会少）。若用户之后又主动把
-    /// 同一账号加回本机，黑名单自动失效放行（见 [`merge_pool_items`]）。
-    pub local_removed_keys: Vec<String>,
+    /// 提交给云端的整池 `pool` 不读它（云端一条都不会少）。每条带删除时刻，
+    /// 只挡「删除那一刻就存在的那份凭据」：该账号在别处**重新登录**后自动放行并清掉
+    /// 记录；本机又主动加回同一账号同样放行（见 [`LocalRemoval`] / [`merge_pool_items`]）。
+    ///
+    /// 落盘键名沿用旧版的 `local_removed_keys`（读得了旧 `Vec<String>`，写回新结构）。
+    #[serde(rename = "local_removed_keys")]
+    pub local_removed: Vec<LocalRemoval>,
     /// 云端已逻辑删除的账号（墓碑快照，最近一次成功同步时带回）。
     ///
     /// 只留「没有活条目与之对应」的最近 [`MAX_TOMBSTONES`] 条。它是「已删除」列表的
@@ -308,11 +379,12 @@ fn pending_deletions() -> HashSet<String> {
     mutate(|s| s.cfg.deleted_keys.iter().cloned().collect()).unwrap_or_default()
 }
 
-/// 主列表删除账号后调一次：把该账号的身份锚点记进**本机防拉回黑名单**（`local_removed_keys`），
-/// 绝不碰 `deleted_keys`、不改 `reviving_ids` —— 云端池成员与墓碑不受主列表删除影响。
+/// 主列表删除账号后调一次：把该账号的身份锚点与**删除时刻**记进本机防拉回记录
+/// （[`BrokerConfig::local_removed`]），绝不碰 `deleted_keys`、不改 `reviving_ids`
+/// —— 云端池成员与墓碑不受主列表删除影响。
 ///
 /// 锚点同时记 key、phone、`sub:<JWT sub>` 三种，防止池里挂打码 key 而本机算出的全号 key
-/// 字符串不等导致「删了又拉回主列表」。这份黑名单**只喂给 [`merge_pool_items`]（本机合并）**，
+/// 字符串不等导致「删了又拉回主列表」。这份记录**只喂给 [`merge_pool_items`]（本机合并）**，
 /// 提交给云端的 `union_pool` 完全不读它。若用户之后又主动把同一账号加回本机，自动放行。
 /// 未绑定时不记：未绑池就没有云端投影，本地删了就是删了。
 pub fn note_local_removed(account: &Account) {
@@ -335,17 +407,17 @@ pub fn note_local_removed(account: &Account) {
     if anchors.is_empty() {
         return;
     }
+    let removed_at = chrono::Utc::now().timestamp_millis();
     mutate(|s| {
-        let mut changed = false;
-        for a in &anchors {
-            if !s.cfg.local_removed_keys.iter().any(|k| k == a) {
-                s.cfg.local_removed_keys.push(a.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            return;
-        }
+        // 同一身份只留最新一次删除：旧记录的时刻更早，留着只会先被判成「已重新登录」失效，
+        // 真正该生效的是这次（`removed_at` 更大，拦得更久）。
+        s.cfg
+            .local_removed
+            .retain(|r| !r.anchors.iter().any(|a| anchors.contains(a)));
+        s.cfg.local_removed.push(LocalRemoval {
+            anchors: anchors.clone(),
+            removed_at: Some(removed_at),
+        });
         if let Err(e) = save_config(&s.dir, &s.cfg) {
             crate::logs::push(
                 &s.dir,
@@ -358,26 +430,90 @@ pub fn note_local_removed(account: &Account) {
     });
 }
 
-/// 池条目是否命中本机防拉回黑名单（按 key / phone / JWT sub 及手机号同身份匹配）。
-fn item_matches_local_removed(item: &PoolItem, local_removed: &HashSet<String>) -> bool {
+/// 一条删除记录的锚点是否命中池里这条（key / phone / `sub:` / 同身份手机号）。
+fn removal_hits_item(rec: &LocalRemoval, item: &PoolItem) -> bool {
     let key = item.key.trim();
-    if !key.is_empty() && local_removed.contains(key) {
-        return true;
-    }
     let phone = item.phone.trim();
-    if !phone.is_empty() && local_removed.contains(phone) {
-        return true;
-    }
-    if let Some(sub) = crate::checkin::token_subject(&item.access_token) {
-        if local_removed.contains(&format!("sub:{sub}")) {
-            return true;
-        }
-    }
-    local_removed.iter().any(|k| {
-        let k = k.trim();
-        (!key.is_empty() && phones_same_identity(k, key))
-            || (!phone.is_empty() && phones_same_identity(k, phone))
+    let sub = crate::checkin::token_subject(&item.access_token).map(|s| format!("sub:{s}"));
+    rec.anchors.iter().any(|a| {
+        let a = a.trim();
+        !a.is_empty()
+            && (a == key
+                || (!phone.is_empty() && a == phone)
+                || sub.as_deref() == Some(a)
+                || (!key.is_empty() && phones_same_identity(a, key))
+                || (!phone.is_empty() && phones_same_identity(a, phone)))
     })
+}
+
+/// 这条删除记录此刻还拦不拦这条池条目。
+///
+/// 判据是**云端那张票是不是删除之后重新登录得来的**：
+/// - 记录没有 `removed_at`（旧版遗留）⇒ 无从判断，视为已失效（放行一次自愈）；
+/// - 云端票带 `auth_time`（用户真正完成登录的时刻）⇒ 晚于删除才算重新登录；
+///   续签只换 `iat` / `updated_at`、`auth_time` 不动 ⇒ 续签不会把删掉的号放回来；
+/// - 票上读不出 `auth_time`（非 JWT 票）⇒ 退回比较 `updated_at`，不比删除晚就仍拦。
+fn removal_blocks_item(rec: &LocalRemoval, item: &PoolItem) -> bool {
+    let Some(removed_at) = rec.removed_at else {
+        return false;
+    };
+    let login_sec = crate::checkin::token_auth_time(&item.access_token)
+        .or_else(|| crate::checkin::token_auth_time(&item.refresh_token));
+    match login_sec {
+        // `auth_time` 精度只到秒：同秒内先删后重登会漏判一次，下次登录才放行 —— 可接受
+        Some(sec) => sec.saturating_mul(1000) <= removed_at,
+        None => item.updated_at.map_or(true, |t| t <= removed_at),
+    }
+}
+
+/// 一条池条目面对本机删除记录的处置结果（[`local_removal_verdict`]）。
+struct LocalRemovalVerdict {
+    /// 这条能不能参与本机合并
+    allowed: bool,
+    /// 命中的记录里已失效的下标：调用方负责把它们从配置里清掉
+    stale: Vec<usize>,
+}
+
+/// 一条池条目面对本机删除记录的裁决。合并（[`merge_pool_items`]）与界面标记
+/// （[`cloud_view`]）共用这一处，免得两边各写一套判据。
+///
+/// 按顺序：
+/// 1. 没命中任何记录 ⇒ 正常合并；
+/// 2. 本机已有同身份账号（用户重新登录 / 导入过）⇒ 放行，命中的记录一并失效；
+/// 3. 命中的记录里只要有一条还拦（[`removal_blocks_item`]）⇒ 拦住，只清掉不拦的那些；
+/// 4. 命中的都不拦（旧版遗留 / 删除后重新登录过）⇒ 放行并清掉。
+fn local_removal_verdict(
+    item: &PoolItem,
+    removals: &[LocalRemoval],
+    accounts: &[Account],
+) -> LocalRemovalVerdict {
+    let hits: Vec<usize> = removals
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| removal_hits_item(r, item))
+        .map(|(i, _)| i)
+        .collect();
+    if hits.is_empty() {
+        return LocalRemovalVerdict {
+            allowed: true,
+            stale: Vec::new(),
+        };
+    }
+    if accounts.iter().any(|a| corresponds(a, item)) {
+        return LocalRemovalVerdict {
+            allowed: true,
+            stale: hits,
+        };
+    }
+    let blocking = hits.iter().any(|&i| removal_blocks_item(&removals[i], item));
+    let stale = hits
+        .into_iter()
+        .filter(|&i| !removal_blocks_item(&removals[i], item))
+        .collect();
+    LocalRemovalVerdict {
+        allowed: !blocking,
+        stale,
+    }
 }
 
 /// 判断本机某条账号是不是「云端弹窗删除的那个 key」对应的副本（按 key 或同身份 `corresponds`）。
@@ -397,8 +533,34 @@ pub fn matches_cloud_key(account: &Account, key: &str) -> bool {
         .is_some_and(|i| corresponds(account, &i))
 }
 
-fn local_removed_keys() -> Vec<String> {
-    mutate(|s| s.cfg.local_removed_keys.clone()).unwrap_or_default()
+/// 当前本机防拉回记录的只读快照（[`BrokerConfig::local_removed`]）。
+fn local_removed_records() -> Vec<LocalRemoval> {
+    mutate(|s| s.cfg.local_removed.clone()).unwrap_or_default()
+}
+
+/// 把已失效的删除记录从配置里清掉（按内容等值匹配，幂等）。
+fn forget_local_removals(stale: &[LocalRemoval]) {
+    if stale.is_empty() {
+        return;
+    }
+    let written = mutate(|s| {
+        let before = s.cfg.local_removed.len();
+        s.cfg.local_removed.retain(|r| !stale.contains(r));
+        if s.cfg.local_removed.len() == before {
+            return Ok(());
+        }
+        save_config(&s.dir, &s.cfg)
+    });
+    if let Some(Err(e)) = written {
+        let dir = data_dir().unwrap_or_default();
+        crate::logs::push(
+            &dir,
+            crate::logs::CAT_SYSTEM,
+            "凭证池",
+            false,
+            format!("清理失效的本机删除标记失败：{e}（下次同步会再试一遍）"),
+        );
+    }
 }
 
 /// 只知道 key 的云端删除（「云端账号」弹窗里那条可能没有本机副本）。
@@ -413,14 +575,14 @@ pub fn note_deleted_key(key: &str) {
             return;
         }
         let had_pending = s.cfg.deleted_keys.iter().any(|k| k == key);
-        let had_local = s.cfg.local_removed_keys.iter().any(|k| k == key);
+        let had_local = s.cfg.local_removed.iter().any(|r| r.has_anchor(key));
         if had_pending && !had_local {
             return;
         }
         if !had_pending {
             s.cfg.deleted_keys.push(key.to_string());
         }
-        s.cfg.local_removed_keys.retain(|k| k.trim() != key);
+        s.cfg.local_removed.retain(|r| !r.has_anchor(key));
         if let Err(e) = save_config(&s.dir, &s.cfg) {
             crate::logs::push(
                 &s.dir,
@@ -433,16 +595,16 @@ pub fn note_deleted_key(key: &str) {
     });
 }
 
-/// 撤回一条「刚删、还没提交」的账号：恢复时要先撤掉待删除（连同本机防拉回黑名单），
+/// 撤回一条「刚删、还没提交」的账号：恢复时要先撤掉待删除（连同本机防拉回记录），
 /// 否则下一轮提交照样漏掉它 / 合并跳过它，服务端或主列表仍看不到它。
 pub fn cancel_pending_deletion(key: &str) {
     let written = mutate(|s| {
         let before_pending = s.cfg.deleted_keys.len();
-        let before_local = s.cfg.local_removed_keys.len();
+        let before_local = s.cfg.local_removed.len();
         s.cfg.deleted_keys.retain(|k| k.trim() != key.trim());
-        s.cfg.local_removed_keys.retain(|k| k.trim() != key.trim());
+        s.cfg.local_removed.retain(|r| !r.has_anchor(key));
         if s.cfg.deleted_keys.len() == before_pending
-            && s.cfg.local_removed_keys.len() == before_local
+            && s.cfg.local_removed.len() == before_local
         {
             return Ok(());
         }
@@ -515,6 +677,9 @@ pub struct CloudAccount {
     pub invalidated_at: Option<i64>,
     /// 只在「已删除」里出现
     pub deleted_at: Option<i64>,
+    /// `true` = 本机主列表删过它且删除记录仍生效：**同步拉取会跳过**这一条。
+    /// 该账号在别处重新登录（或本机重新加回）后自动解除，见 [`LocalRemoval`]。
+    pub local_removed: bool,
 }
 
 /// `broker_cloud_snapshot` 的返回：一次读取云端池的结果（可能来自缓存）。
@@ -557,16 +722,22 @@ fn cloud_account(item: &PoolItem) -> CloudAccount {
         updated_at: item.updated_at,
         invalidated_at: item.invalidated_at,
         deleted_at: item.deleted_at,
+        // 由 cloud_view 按本机删除记录填：单条转换默认不算被本机删过
+        local_removed: false,
     }
 }
 
 /// 缓存 → 界面视图。
 ///
-/// 「本机已请求删除、还没提交」的条目先从在线列表里挡掉：不挡的话，刚点完删除
-/// 再打开弹窗，它又出现在云端列表里（服务端要等下一轮整池提交才记墓碑）。
+/// - 「本机已请求删除、还没提交」的条目先从在线列表里挡掉：不挡的话，刚点完删除
+///   再打开弹窗，它又出现在云端列表里（服务端要等下一轮整池提交才记墓碑）。
+/// - 在线列表每条按 [`local_removal_verdict`] 标出 `local_removed` —— 与同步合并
+///   **同一套判据**，界面才能解释「云端 6 个、主列表只有 5 个」。
 fn cloud_view(
     cache: &CloudCache,
     pending: &HashSet<String>,
+    local_removed: &[LocalRemoval],
+    local_accounts: &[Account],
     stale: bool,
     error: Option<String>,
 ) -> CloudSnapshot {
@@ -575,7 +746,11 @@ fn cloud_view(
         .items
         .iter()
         .filter(|i| i.deleted_at.is_none() && !pending.contains(i.key.trim()))
-        .map(cloud_account)
+        .map(|i| {
+            let mut acc = cloud_account(i);
+            acc.local_removed = !local_removal_verdict(i, local_removed, local_accounts).allowed;
+            acc
+        })
         .collect();
     let mut deleted: Vec<CloudAccount> = cache.deleted.iter().map(cloud_account).collect();
     deleted.sort_by(|a, b| b.deleted_at.unwrap_or(0).cmp(&a.deleted_at.unwrap_or(0)));
@@ -594,6 +769,16 @@ fn cloud_cache() -> Option<Arc<CloudCache>> {
     snapshot().1.cloud
 }
 
+/// 本机视角的「删除记录 + 本机账号」：给云端视图判断「这条会不会被同步跳过」，
+/// 喂给 [`local_removal_verdict`] 的判据与同步合并一字不差。
+fn local_view_state() -> (Vec<LocalRemoval>, Vec<Account>) {
+    let removals = local_removed_records();
+    let accounts = data_dir()
+        .map(|d| accounts::load_accounts(&d))
+        .unwrap_or_default();
+    (removals, accounts)
+}
+
 /// 当前缓存对应的视图（不打网络）。没读过、或池已换绑时返回 `None`。
 pub fn cached_snapshot() -> Option<CloudSnapshot> {
     let uuid = snapshot().0;
@@ -601,7 +786,15 @@ pub fn cached_snapshot() -> Option<CloudSnapshot> {
     if uuid.as_deref() != Some(cache.uuid.as_str()) {
         return None;
     }
-    Some(cloud_view(&cache, &pending_deletions(), false, None))
+    let (local_removed, local_accounts) = local_view_state();
+    Some(cloud_view(
+        &cache,
+        &pending_deletions(),
+        &local_removed,
+        &local_accounts,
+        false,
+        None,
+    ))
 }
 
 /// 云端池的读取结果（`GET /v1/pool/{uuid}`）。
@@ -627,10 +820,18 @@ pub async fn cloud_snapshot(force: bool) -> Result<CloudSnapshot, String> {
     };
     let cached = cloud_cache().filter(|c| c.uuid == uuid);
     let now = chrono::Utc::now().timestamp_millis();
+    let (local_removed, local_accounts) = local_view_state();
     if !force {
         if let Some(c) = cached.as_ref() {
             if now - c.at_ms < CLOUD_TTL_MS {
-                return Ok(cloud_view(c, &pending_deletions(), false, None));
+                return Ok(cloud_view(
+                    c,
+                    &pending_deletions(),
+                    &local_removed,
+                    &local_accounts,
+                    false,
+                    None,
+                ));
             }
         }
     }
@@ -656,10 +857,24 @@ pub async fn cloud_snapshot(force: bool) -> Result<CloudSnapshot, String> {
             });
             // 墓碑快照照旧落盘：离线时换绑前的「已删除」还能恢复
             store_tombstones(resp.deleted, &resp.items);
-            Ok(cloud_view(&cache, &pending_deletions(), false, None))
+            Ok(cloud_view(
+                &cache,
+                &pending_deletions(),
+                &local_removed,
+                &local_accounts,
+                false,
+                None,
+            ))
         }
         Err((kind, m)) => match cached {
-            Some(c) => Ok(cloud_view(&c, &pending_deletions(), true, Some(m))),
+            Some(c) => Ok(cloud_view(
+                &c,
+                &pending_deletions(),
+                &local_removed,
+                &local_accounts,
+                true,
+                Some(m),
+            )),
             None => Err(on_failure(kind, m)),
         },
     }
@@ -1097,7 +1312,7 @@ fn set_uuid(uuid: Option<String>) -> Result<(), String> {
         // 「待删除 / 待恢复」和墓碑都是相对某一池的：
         // 换池后旧 key 与旧账号 id 没有意义，也不该在新池上生效
         s.cfg.deleted_keys.clear();
-        s.cfg.local_removed_keys.clear();
+        s.cfg.local_removed.clear();
         s.cfg.reviving_ids.clear();
         s.cfg.deleted_items.clear();
         // 云端读数缓存跟着这一池走：换池 / 解绑后旧的「云端账号」不能再显示
@@ -1719,27 +1934,31 @@ fn note_adopted(accounts: &[Account], before: &HashSet<String>, cloud_ids: &mut 
     }
 }
 
-/// 本轮**只用于本地合并**的池快照：在完整活条目上滤掉主列表刚删掉的账号（按同身份黑名单），
-/// 防止同步把它们拉回本机主列表。
+/// 本轮**只用于本地合并**的池快照：在完整活条目上滤掉主列表删掉的账号（按同身份删除记录），
+/// 防止同步把它们拉回本机主列表。返回 `(可合并条目, 失效记录下标)`。
 ///
 /// **主 → 云隔离铁律**：这份过滤结果只喂给 [`merge_into`]；提交给云端的 `union_pool`
 /// 用的是**未过滤 `local_removed` 的 `live_items`**，因此主列表删掉的账号在池里原样保留。
-/// 若本地 `accounts` 里已经有同身份账号（用户又主动导入 / 登录加回来了），不再拦截，自动放行。
+/// 放行 / 拦截判据收在 [`local_removal_verdict`]：本机已有同身份账号、或该账号删除后
+/// 在别处重新登录过，都不再拦截 —— 命中的记录同时失效（下标随第二个返回值带出，
+/// 由调用方从配置里清掉）。
 fn merge_pool_items(
     live_items: &[PoolItem],
-    local_removed: &HashSet<String>,
+    local_removed: &[LocalRemoval],
     accounts: &[Account],
-) -> Vec<PoolItem> {
-    live_items
-        .iter()
-        .filter(|i| {
-            if !item_matches_local_removed(i, local_removed) {
-                return true;
-            }
-            accounts.iter().any(|a| corresponds(a, i))
-        })
-        .cloned()
-        .collect()
+) -> (Vec<PoolItem>, Vec<usize>) {
+    let mut items = Vec::new();
+    let mut stale: HashSet<usize> = HashSet::new();
+    for item in live_items {
+        let v = local_removal_verdict(item, local_removed, accounts);
+        if v.allowed {
+            items.push(item.clone());
+        }
+        stale.extend(v.stale);
+    }
+    let mut stale: Vec<usize> = stale.into_iter().collect();
+    stale.sort_unstable();
+    (items, stale)
 }
 
 /// 把池里那份并进本机账号：**并集** —— 本地独有的账号一个都不删。
@@ -2001,7 +2220,7 @@ fn apply_pool_snapshot(
     items: &[PoolItem],
     deleted: &[PoolItem],
     pending: &HashSet<String>,
-    local_removed: &HashSet<String>,
+    local_removed: &[LocalRemoval],
     reviving: &HashSet<String>,
     cloud: &mut HashSet<String>,
     already_seeded: bool,
@@ -2012,7 +2231,31 @@ fn apply_pool_snapshot(
         .filter(|i| i.deleted_at.is_none() && !pending.contains(i.key.trim()))
         .cloned()
         .collect();
-    let merge_items = merge_pool_items(&live_items, local_removed, accounts);
+    let (merge_items, stale_removals) = merge_pool_items(&live_items, local_removed, accounts);
+    if !stale_removals.is_empty() {
+        // 失效的删除记录（旧版遗留 / 删除后别处重新登录 / 本机已加回）清掉：
+        // 留着只会让下一条对不上的记录继续误导判断；清掉后同步与界面标记看到的是同一份状态。
+        let gone: Vec<LocalRemoval> = stale_removals
+            .iter()
+            .filter_map(|&i| local_removed.get(i).cloned())
+            .collect();
+        let labels: Vec<String> = gone
+            .iter()
+            .map(LocalRemoval::label)
+            .filter(|s| !s.is_empty())
+            .collect();
+        forget_local_removals(&gone);
+        crate::logs::push(
+            dir,
+            crate::logs::CAT_SYSTEM,
+            "凭证池",
+            true,
+            format!(
+                "解除本机删除标记（账号删除后在别处重新登录过，或本机已重新加回）：{}",
+                labels.join("、")
+            ),
+        );
+    }
     let mut pruned_names = prune_cloud_deleted(accounts, cloud, deleted, &live_items, reviving);
     pruned_names.extend(prune_cloud_gone(accounts, cloud, &live_items, reviving));
     let before_merge: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
@@ -2922,7 +3165,7 @@ pub async fn sync(dir: &Path, force: bool) -> Result<SyncReport, String> {
     let already_seeded = origin_seeded();
     let mut cloud: HashSet<String> = current_cloud.iter().cloned().collect();
     let pending = pending_deletions();
-    let local_removed: HashSet<String> = local_removed_keys().into_iter().collect();
+    let local_removed = local_removed_records();
     let reviving = pending_revives();
 
     let (merged, pruned) = apply_pool_snapshot(
@@ -3327,6 +3570,20 @@ mod tests {
         }
     }
 
+    /// 删除记录的测试时刻（毫秒，约 2026-09-21）；「删除前登录 / 删除后重新登录」以它分界
+    const REMOVED_AT: i64 = 1_790_000_000_000;
+    /// 删除**之前**那次登录的 `auth_time`（秒）
+    const LOGIN_BEFORE: i64 = 1_789_999_000;
+    /// 删除**之后**重新登录的 `auth_time`（秒）
+    const LOGIN_AFTER: i64 = 1_790_000_100;
+
+    fn removal(anchors: &[&str], removed_at: i64) -> LocalRemoval {
+        LocalRemoval {
+            anchors: anchors.iter().map(|s| s.to_string()).collect(),
+            removed_at: Some(removed_at),
+        }
+    }
+
     // ── 判死前本地票 vs 云端票对比 ──────────────────────────────────────
 
     #[test]
@@ -3668,11 +3925,11 @@ mod tests {
     #[test]
     fn local_removal_never_removes_or_alters_the_cloud_pool_row() {
         let pool_item = item("13800000000", "cloud-at", Some(2_000));
-        let mut local_removed: HashSet<String> = ["13800000000".to_string()].into_iter().collect();
-        // 本机 `accounts` 已删（空列表），黑名单里留着本机 key + 打码别名锚点
-        local_removed.insert("138****0000".to_string());
-        let merge_items = merge_pool_items(&[pool_item.clone()], &local_removed, &[]);
+        // 本机 `accounts` 已删（空列表），删除记录里留着本机 key + 打码别名锚点
+        let local_removed = vec![removal(&["13800000000", "138****0000"], REMOVED_AT)];
+        let (merge_items, stale) = merge_pool_items(&[pool_item.clone()], &local_removed, &[]);
         assert!(merge_items.is_empty(), "本机合并不再拉回主列表");
+        assert!(stale.is_empty(), "删除记录还要留着继续拦");
 
         let (submitted, _) = union_pool(&[pool_item.clone()], &[], 0);
         assert_eq!(submitted.len(), 1, "提交给云端的池里这条原样保留");
@@ -3689,17 +3946,92 @@ mod tests {
         assert_eq!(submitted2[0].deleted_at, None);
     }
 
-    /// 同身份黑名单跨 key 形态（打码 ↔ 全号）拦拉回；本机重新加回后自动放行。
+    /// 同身份删除记录跨 key 形态（打码 ↔ 全号）拦拉回；本机重新加回后自动放行并清掉记录。
     #[test]
     fn local_removed_matches_masked_identity_and_allows_explicit_readd() {
-        let cloud = item("17674785984", &jwt_claims("u9", 100), Some(9_999_999_999));
-        let mut blocked_keys = HashSet::new();
-        blocked_keys.insert("176****5984".to_string());
-        assert_eq!(merge_pool_items(&[cloud.clone()], &blocked_keys, &[]).len(), 0, "打码黑名单拦住全号池条目");
+        let mut cloud = item(
+            "17674785984",
+            &jwt_with_auth("u9", LOGIN_BEFORE, LOGIN_BEFORE),
+            Some(9_999_999_999),
+        );
+        cloud.updated_at = Some(LOGIN_BEFORE * 1000);
+        let blocked = vec![removal(&["176****5984"], REMOVED_AT)];
+        let (items, stale) = merge_pool_items(&[cloud.clone()], &blocked, &[]);
+        assert!(items.is_empty(), "打码删除记录拦住全号池条目");
+        assert!(stale.is_empty(), "同一次登录的票仍要被拦");
 
         let mut readded = acct("n", Some("176****5984"), &jwt_claims("u9", 200));
         readded.id = "readd-1".into();
-        assert_eq!(merge_pool_items(&[cloud], &blocked_keys, &[readded]).len(), 1, "本机重新加回同身份账号后放行");
+        let (items, stale) = merge_pool_items(&[cloud], &blocked, &[readded]);
+        assert_eq!(items.len(), 1, "本机重新加回同身份账号后放行");
+        assert_eq!(stale, vec![0], "命中的删除记录随放行失效、待清理");
+    }
+
+    /// 回归（2026-01-01）：旧版遗留的无时间删除记录让账号永远拉不回来 ——
+    /// 「云端 6 个、这台设备只能拉到 5 个」。没有 `removed_at` 就无从判断是否重新登录过 ⇒
+    /// 放行一次并清掉记录（自愈）。
+    #[test]
+    fn legacy_removal_records_without_a_timestamp_heal_and_stop_blocking() {
+        let cloud = item(
+            "19152062883",
+            &jwt_with_auth("u9", LOGIN_AFTER, LOGIN_AFTER),
+            Some(9_999_999_999),
+        );
+        // 旧版落盘形态就是扁平字符串
+        let legacy: LocalRemoval = serde_json::from_str(r#""19152062883""#).unwrap();
+        assert_eq!(legacy.removed_at, None);
+        let (items, stale) = merge_pool_items(&[cloud], &[legacy], &[]);
+        assert_eq!(items.len(), 1, "旧版遗留记录不再永久拦截");
+        assert_eq!(stale, vec![0], "记录放行后清掉，不再反复参与判断");
+    }
+
+    /// 删除后**别处重新登录**（`auth_time` 晚于删除时刻）⇒ 用户又要它了：放行并清记录。
+    #[test]
+    fn reauthentication_after_removal_unblocks_and_heals() {
+        let cloud = item(
+            "19152062883",
+            &jwt_with_auth("u9", LOGIN_AFTER, LOGIN_AFTER),
+            Some(9_999_999_999),
+        );
+        let blocked = vec![removal(&["19152062883"], REMOVED_AT)];
+        let (items, stale) = merge_pool_items(&[cloud], &blocked, &[]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(stale, vec![0]);
+    }
+
+    /// 关键反例：**续签轮换 ≠ 重新登录**。同一 `auth_time` 的票被续签刷新后
+    /// （`iat` / `updated_at` 都晚于删除时刻），删除记录必须继续拦 ——
+    /// 否则本机删掉的号会被续签「复活」，主 → 云隔离就形同虚设。
+    #[test]
+    fn a_refreshed_token_does_not_lift_the_local_removal() {
+        let mut cloud = item(
+            "19152062883",
+            &jwt_with_auth("u9", LOGIN_AFTER, LOGIN_BEFORE),
+            Some(9_999_999_999),
+        );
+        cloud.updated_at = Some(REMOVED_AT + 60_000); // 续签后回写，上传时间晚于删除
+        let blocked = vec![removal(&["19152062883"], REMOVED_AT)];
+        let (items, stale) = merge_pool_items(&[cloud], &blocked, &[]);
+        assert!(items.is_empty(), "只是续签过的票仍拦");
+        assert!(stale.is_empty(), "记录保留");
+    }
+
+    /// 票上读不出 `auth_time`（非 JWT 票）时退回 `updated_at`：不比删除晚就仍拦，
+    /// 比删除晚说明上游确实重新发过票 ⇒ 放行。
+    #[test]
+    fn without_auth_time_falls_back_to_updated_at() {
+        let mut old = item("13800000000", "opaque-token", Some(1));
+        old.updated_at = Some(REMOVED_AT - 1);
+        let blocked = vec![removal(&["13800000000"], REMOVED_AT)];
+        let (items, stale) = merge_pool_items(&[old.clone()], &blocked, &[]);
+        assert!(items.is_empty(), "上传时间早于删除 ⇒ 仍拦");
+        assert!(stale.is_empty());
+
+        let mut newer = old;
+        newer.updated_at = Some(REMOVED_AT + 1);
+        let (items, stale) = merge_pool_items(&[newer], &blocked, &[]);
+        assert_eq!(items.len(), 1, "上传时间晚于删除 ⇒ 放行");
+        assert_eq!(stale, vec![0]);
     }
 
     /// 死票不进池：本机独有且已判死的账号不会新增云端条目。
@@ -3962,6 +4294,14 @@ mod tests {
         format!("h.{enc}.s")
     }
 
+    /// 带 `auth_time` 的 JWT：`iat` 可被续签刷新，`auth_time` 只在重新登录时才变
+    fn jwt_with_auth(sub: &str, iat: i64, auth_time: i64) -> String {
+        use base64::Engine as _;
+        let payload = format!(r#"{{"sub":"{sub}","iat":{iat},"auth_time":{auth_time}}}"#);
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        format!("h.{enc}.s")
+    }
+
     /// 回归（2026-10-24 实测）：本机那条手机号被打码 `138****0000`，池里那条是完整号码
     /// `13800000000` —— 只比 key 就并不到一起，一次导入出现**两条同名账号，一真一假**。
     /// 而且池里那张是 09-28 的死票，`exp` 反而更晚，不能被它盖掉。
@@ -3989,18 +4329,20 @@ mod tests {
             item("13800000000", "t138", Some(500_000)),
             item("13900000000", "t139", Some(500_000)),
         ];
-        let local_removed: HashSet<String> = ["13800000000".to_string()].into_iter().collect();
+        let local_removed = vec![removal(&["13800000000"], REMOVED_AT)];
 
-        // 本地合并快照：滤掉主列表刚删的 138；但提交给云端的 live_items 里 138 仍在
-        let merge_items = merge_pool_items(&live, &local_removed, &[]);
+        // 本地合并快照：滤掉主列表删的 138；但提交给云端的 live_items 里 138 仍在
+        let (merge_items, stale) = merge_pool_items(&live, &local_removed, &[]);
         assert_eq!(merge_items.len(), 1);
         assert_eq!(merge_items[0].key, "13900000000");
+        assert!(stale.is_empty(), "删除记录继续生效");
         assert_eq!(live.len(), 2, "提交用的云端活条目绝不能被本机黑名单过滤");
 
-        // 用户又主动把该号加回本地 accounts：黑名单自动放行，合并照常
+        // 用户又主动把该号加回本地 accounts：删除记录自动失效，合并照常
         let readded = vec![acct("back", Some("13800000000"), "t138")];
-        let merge_after_readd = merge_pool_items(&live, &local_removed, &readded);
+        let (merge_after_readd, stale) = merge_pool_items(&live, &local_removed, &readded);
         assert_eq!(merge_after_readd.len(), 2, "本地已有同 key 账号时黑名单不再拦截");
+        assert_eq!(stale, vec![0], "命中的记录随之失效");
     }
 
     #[test]
@@ -4150,7 +4492,7 @@ mod tests {
             cloud_keys: vec!["138".into()],
             renewer_seen: true,
             deleted_keys: vec![],
-            local_removed_keys: vec!["139".into()],
+            local_removed: vec![removal(&["139"], REMOVED_AT)],
             deleted_items: vec![],
             reviving_ids: vec![],
         };
@@ -4161,7 +4503,20 @@ mod tests {
         assert!(json.contains("origin_seeded"));
         assert!(json.contains("renewer_seen"));
         assert!(json.contains("deleted_keys"));
+        assert!(json.contains("local_removed_keys"), "落盘键名沿用旧版，升级前后同一份配置");
         assert!(!json.contains("version"), "版本号是运行时状态，不该落盘");
+
+        // 旧版 `local_removed_keys: ["139"]`（扁平字符串数组）必须能读成无时间记录，不丢标记
+        let legacy: BrokerConfig =
+            serde_json::from_str(r#"{"pool_uuid":"abc","local_removed_keys":["139","sub:x"]}"#)
+                .unwrap();
+        assert_eq!(legacy.local_removed.len(), 2);
+        assert!(legacy.local_removed.iter().all(|r| r.removed_at.is_none()));
+        assert!(legacy.local_removed[0].has_anchor("139"));
+
+        // 新版写回的结构能原样读回
+        let roundtrip: BrokerConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.local_removed, cfg.local_removed);
 
         // 旧版本残留的未知字段要能读进来而不是整份报废；
         // 老文件缺各项必须能读成默认值（升级那一刻不能删任何账号，也不能认错续签设备）
@@ -4326,12 +4681,47 @@ mod tests {
             at_ms: 123,
         };
         let pending: HashSet<String> = ["139".to_string()].into_iter().collect();
-        let view = cloud_view(&cache, &pending, false, None);
+        let view = cloud_view(&cache, &pending, &[], &[], false, None);
         let keys: Vec<&str> = view.accounts.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, vec!["138"], "已请求删除、还没提交的不该出现在在线列表");
         let tomb: Vec<&str> = view.deleted.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(tomb, vec!["older", "old"], "墓碑按删除时间倒序");
         assert_eq!(view.version, Some(7));
+    }
+
+    /// 云端弹窗要能解释「云端 6 个、主列表只有 5 个」：被本机删除记录挡下的那条标 `local_removed`；
+    /// 删除后重新登录过的（记录已失效）不标 —— 判据与同步合并同一套。
+    #[test]
+    fn cloud_view_marks_accounts_skipped_by_local_removal() {
+        let mut blocked_item = item("13800000000", "opaque-old", Some(1));
+        blocked_item.updated_at = Some(REMOVED_AT - 1);
+        let reauthed = item(
+            "13900000000",
+            &jwt_with_auth("u9", LOGIN_AFTER, LOGIN_AFTER),
+            Some(2),
+        );
+        let cache = CloudCache {
+            uuid: "u".into(),
+            items: vec![blocked_item, reauthed],
+            deleted: Vec::new(),
+            version: Some(1),
+            at_ms: 1,
+        };
+        let removals = vec![
+            removal(&["13800000000"], REMOVED_AT),
+            removal(&["13900000000"], REMOVED_AT),
+        ];
+        let view = cloud_view(&cache, &HashSet::new(), &removals, &[], false, None);
+        assert!(view.accounts[0].local_removed, "被删除记录拦住的条目要标出来");
+        assert!(
+            !view.accounts[1].local_removed,
+            "删除后重新登录过的不再标（合并时会放行并清记录）"
+        );
+
+        // 本机已有同身份账号（重新加回）⇒ 同步不会跳过，界面也不该标
+        let readded = vec![acct("back", Some("13800000000"), "opaque-old")];
+        let view = cloud_view(&cache, &HashSet::new(), &removals, &readded, false, None);
+        assert!(!view.accounts[0].local_removed);
     }
 
     #[test]
@@ -4346,6 +4736,8 @@ mod tests {
                 at_ms: 1,
             },
             &HashSet::new(),
+            &[],
+            &[],
             false,
             None,
         );
@@ -4369,6 +4761,8 @@ mod tests {
                 at_ms: 1,
             },
             &HashSet::new(),
+            &[],
+            &[],
             false,
             None,
         );

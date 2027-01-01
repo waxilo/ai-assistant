@@ -652,7 +652,20 @@ function CloudAccountsDialog({
                     return (
                       <tr key={a.key} className={dead ? "row-dead" : undefined}>
                         <td>
-                          <AccountCell name={a.name} phone={a.phone} />
+                          <AccountCell
+                            name={a.name}
+                            phone={a.phone}
+                            badge={
+                              a.local_removed ? (
+                                <span
+                                  className="badge badge-err"
+                                  title="本机主列表删过这个账号：同步拉取会跳过它。该账号在别处重新登录（或本机重新加回同一账号）后自动解除"
+                                >
+                                  本机已删 · 拉取跳过
+                                </span>
+                              ) : undefined
+                            }
+                          />
                         </td>
                         <td className="num">
                           {bal != null ? (

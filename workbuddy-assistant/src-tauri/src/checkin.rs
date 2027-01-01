@@ -97,6 +97,18 @@ pub(crate) fn checkin_auth_rejected(rec: &crate::accounts::CheckinRecord) -> boo
     !rec.success && (rec.code == Some(401) || rec.message.starts_with("HTTP 401"))
 }
 
+/// 用户**真正完成登录**的时刻（秒，OIDC `auth_time`）。
+///
+/// 与 `iat` 不同：续签（用 refresh token 换新票）只刷新 `iat`，`auth_time` 保持原值
+/// —— 2026-01-01 实测云端池内 6 条里有 4 条 `iat` 晚于 `auth_time`，都是续签过的；
+/// 只有重新登录才会拿到新的 `auth_time`。主列表删除黑名单靠它区分
+/// 「别处重新登录了」（该放行）与「只是被续签轮换」（还得拦）。
+pub(crate) fn token_auth_time(token: &str) -> Option<i64> {
+    let v = token_claim(token, "auth_time")?;
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 pub(crate) fn token_issued_at(token: &str) -> Option<i64> {
     let v = token_claim(token, "iat")?;
     v.as_i64()

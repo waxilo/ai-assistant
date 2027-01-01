@@ -264,6 +264,8 @@ export interface CloudAccount {
   invalidated_at?: number | null;
   /** 只在「已删除」里出现 */
   deleted_at: number | null;
+  /** true = 本机主列表删过它且删除记录仍生效：同步拉取会跳过这一条（别处重新登录后自动解除） */
+  local_removed: boolean;
 }
 
 /** 一次读取云端池的结果（可能来自缓存） */
